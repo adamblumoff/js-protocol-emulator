@@ -5,7 +5,7 @@ project:
   discord:      ""
   description:  "4-engine PIO-style programmable protocol emulator with linked FIFOs, passive pin tap, open-drain I/O, and programmable CRC/NRZI/Manchester/bit-stuffing bitstream primitives."
   language:     "Verilog"
-  clock_hz:     40000000
+  clock_hz:     33333333
 
   # 8x4 tiles (32 tiles, ~1.0 mm^2) for the Jane Street Protocol Emulator ASIC Competition
   tiles: "8x4"
