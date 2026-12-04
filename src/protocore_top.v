@@ -19,7 +19,7 @@
 
 module protocore_top #(
     parameter NUM_ENGINES = 4,
-    parameter IMEM_DEPTH  = 64,
+    parameter IMEM_DEPTH  = `PC_IMEM_DEPTH,
     parameter FIFO_DEPTH  = 4,
     parameter ENABLE_BTU  = 1
 ) (
@@ -97,7 +97,7 @@ module protocore_top #(
   // ------------------------------------------------------------------ global registers
   reg [3:0]  sm_run;
   reg [3:0]  irq_flags;
-  reg [5:0]  imem_addr;
+  reg [4:0]  imem_addr;
   reg [15:0] od_reg;      // [7:0] open-drain mask, [15:8] output invert mask (uio)
   reg [15:0] owner_lo;
   reg [13:0] owner_hi;
@@ -110,7 +110,7 @@ module protocore_top #(
     if (!rst_n) begin
       sm_run    <= 4'd0;
       irq_flags <= 4'd0;
-      imem_addr <= 6'd0;
+      imem_addr <= 5'd0;
       od_reg    <= 16'd0;
       owner_lo  <= 16'd0;
       owner_hi  <= 14'd0;
@@ -120,8 +120,8 @@ module protocore_top #(
       if (wr_od)    od_reg   <= reg_wdata;
       if (wr_own_l) owner_lo <= reg_wdata;
       if (wr_own_h) owner_hi <= reg_wdata[13:0];
-      if (wr_iaddr)      imem_addr <= reg_wdata[5:0];
-      else if (wr_idata) imem_addr <= imem_addr + 6'd1;
+      if (wr_iaddr)      imem_addr <= reg_wdata[4:0];
+      else if (wr_idata) imem_addr <= imem_addr + 5'd1;
       irq_flags <= (irq_flags & ~(eng_irq_clr | host_irq_clr)) | eng_irq_set | host_irq_set;
       ts_cnt    <= ts_rst ? 16'd0 : (ts_cnt + 16'd1);
     end
@@ -168,8 +168,9 @@ module protocore_top #(
       localparam [1:0] KID = k;
 
       wire [5:0]  pc_k;
+      wire        _unused_pc5_k = pc_k[5];
       wire [1:0]  tx_src_k;
-      wire [15:0] instr_k = sm_run[k] ? imem[pc_k] : 16'd0;
+      wire [15:0] instr_k = sm_run[k] ? imem[pc_k[4:0]] : 16'd0;
       wire        sel_k   = (reg_addr[6:4] == SEL);
       wire [1:0]  tgt_k   = KID + tx_src_k;
       wire [7:0]  link_data_k = rx_head_all[8*tgt_k +: 8];
@@ -249,7 +250,7 @@ module protocore_top #(
           `REG_CTRL:         reg_rdata = {12'd0, sm_run};
           `REG_STATUS:       reg_rdata = {rx_empty, rx_full, tx_empty, tx_full};
           `REG_IRQ_REG:      reg_rdata = {4'd0, btu_flags, timeout_flags, irq_flags};
-          `REG_IMEM_ADDR:    reg_rdata = {10'd0, imem_addr};
+          `REG_IMEM_ADDR:    reg_rdata = {11'd0, imem_addr};
           `REG_IMEM_DATA:    reg_rdata = imem_host_rd;
           `REG_OD_MASK:      reg_rdata = od_reg;
           `REG_PIN_OWNER_LO: reg_rdata = owner_lo;

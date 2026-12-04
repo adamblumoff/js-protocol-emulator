@@ -179,7 +179,7 @@ module proto_engine #(
       rs_rising <= 1'b0;
       rs_off    <= 2'd0;
       wrap_bot  <= 6'd0;
-      wrap_top  <= 6'h3F;
+      wrap_top  <= 6'h1F;
       tx_src    <= 2'd0;
       out_shr   <= 1'b0;
       in_shr    <= 1'b0;
@@ -199,8 +199,8 @@ module proto_engine #(
           rs_en     <= host_wdata[15];
         end
         `SMREG_EXECCTRL: begin
-          wrap_bot <= host_wdata[5:0];
-          wrap_top <= host_wdata[11:6];
+          wrap_bot <= {1'b0, host_wdata[4:0]};
+          wrap_top <= {1'b0, host_wdata[10:6]};
           tx_src   <= host_wdata[13:12];
           out_shr  <= host_wdata[14];
           in_shr   <= host_wdata[15];
@@ -425,7 +425,7 @@ module proto_engine #(
   reg       stall;
   reg       jt;
   reg       pc_jump;
-  reg [5:0] pc_jump_val;
+  reg [4:0] pc_jump_val;
   reg       x_we;
   reg [7:0] x_nv;
   reg       y_we;
@@ -459,7 +459,7 @@ module proto_engine #(
     stall        = 1'b0;
     jt           = 1'b0;
     pc_jump      = 1'b0;
-    pc_jump_val  = instr_i[5:0];
+    pc_jump_val  = instr_i[4:0];
     x_we         = 1'b0;
     x_nv         = x_reg;
     y_we         = 1'b0;
@@ -593,7 +593,7 @@ module proto_engine #(
                 end
                 `OUT_PC: begin
                   pc_jump     = 1'b1;
-                  pc_jump_val = {5'd0, ob};
+                  pc_jump_val = {4'd0, ob};
                 end
                 default: ;
               endcase
@@ -623,7 +623,7 @@ module proto_engine #(
               end
               `OUT_PC: begin
                 pc_jump     = 1'b1;
-                pc_jump_val = out_bits[5:0];
+                pc_jump_val = out_bits[4:0];
               end
               `OUT_DIFF: begin
                 pw_en    = 1'b1;
@@ -696,7 +696,7 @@ module proto_engine #(
             end
             `MOVD_PC: begin
               pc_jump     = 1'b1;
-              pc_jump_val = mov_val[5:0];
+              pc_jump_val = mov_val[4:0];
             end
             `MOVD_ISR: begin
               isr_we     = 1'b1;
@@ -837,9 +837,9 @@ module proto_engine #(
       else if (irq_wait_clr) irq_waiting <= 1'b0;
       if (!stall) begin
         delay_cnt <= new_delay;
-        if (pc_jump)              pc <= pc_jump_val;
+        if (pc_jump)              pc <= {1'b0, pc_jump_val[4:0]};
         else if (pc == wrap_top)  pc <= wrap_bot;
-        else                      pc <= pc + 6'd1;
+        else                      pc <= {1'b0, pc[4:0] + 5'd1};
       end
     end else if (tick) begin
       delay_cnt <= delay_cnt - 8'd1;   // tick & ~exec & ~restart => delay_cnt != 0

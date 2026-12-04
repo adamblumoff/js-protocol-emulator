@@ -6,6 +6,7 @@
  */
 
 `default_nettype none
+`include "isa_defs.vh"
 `timescale 1ns / 1ps
 
 /* verilator lint_off DECLFILENAME */
@@ -23,7 +24,7 @@ module tt_um_adamblumoff_protocore (
 
   protocore_top #(
       .NUM_ENGINES(4),
-      .IMEM_DEPTH (64),
+      .IMEM_DEPTH (`PC_IMEM_DEPTH),
       .FIFO_DEPTH (4),
       .ENABLE_BTU (1)
   ) u_top (

@@ -1,7 +1,7 @@
 """AUTO-GENERATED from spec/isa.yaml by tools/gen_isa.py — DO NOT EDIT."""
 
 NUM_ENGINES = 4
-IMEM_DEPTH = 64
+IMEM_DEPTH = 32
 FIFO_DEPTH = 4
 
 SIDESET = {'NONE': 0, 'LOW': 1, 'HIGH': 2, 'TOGGLE': 3}

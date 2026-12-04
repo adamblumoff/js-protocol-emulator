@@ -8,7 +8,7 @@ meta:
   name: ProtoCore
   version: "1.0"
   num_engines: 4
-  imem_depth: 64
+  imem_depth: 32
   instr_width: 16
   fifo_depth: 4
   data_width: 8

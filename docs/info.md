@@ -1,6 +1,6 @@
 ## How it works
 
-**ProtoCore** (`tt_um_adamblumoff_protocore`) is a general-purpose, reprogrammable protocol emulator ASIC targeting Tiny Tapeout IHP 130nm CMOS5L (`8x4` tiles). Rather than implementing hard-coded UART, SPI, or I2C peripherals, ProtoCore provides four single-cycle, PIO-style programmable pin engines (`SM0`–`SM3`) backed by a shared 64 × 16-bit instruction memory, linkable inter-engine FIFOs, passive internal pin tapping, hardware open-drain I/O, and protocol-agnostic bitstream primitives.
+**ProtoCore** (`tt_um_adamblumoff_protocore`) is a general-purpose, reprogrammable protocol emulator ASIC targeting Tiny Tapeout IHP 130nm CMOS5L (`8x4` tiles). Rather than implementing hard-coded UART, SPI, or I2C peripherals, ProtoCore provides four single-cycle, PIO-style programmable pin engines (`SM0`–`SM3`) backed by a shared 32 × 16-bit instruction memory, linkable inter-engine FIFOs, passive internal pin tapping, hardware open-drain I/O, and protocol-agnostic bitstream primitives.
 
 ### Key Architectural Blocks
 - **Single-Clock Host SPI Port (`ui_in[2:0]` / `uo_out[0]`):** Oversampled SPI Mode-0 24-bit register/program loader (`CS_N`, `SCK`, `MOSI`, `MISO`) operating entirely in the `clk` domain with 2-FF input synchronizers and zero clock-domain crossings. Leaves all 8 bidirectional `uio[7:0]` pads free for protocols.
@@ -10,7 +10,7 @@
 - **Safety & Reset Hygiene:** Every output is registered and every input passes through a 2-FF synchronizer. Per-pin hardware open-drain mode (`OD_MASK`) ties `uio_out[i] = 0` so firmware can never drive an open-drain bus high. Active-low reset (`rst_n = 0`) halts all engines and forces `uio_oe = 8'h00`.
 
 ### Demonstrated Firmware Programs
-All eight protocols live in `firmware/*.pasm` and share the 64-word instruction store:
+All eight protocols live in `firmware/*.pasm` and share the 32-word instruction store:
 1. **UART TX** (6 words) and **UART RX** (8 words), 8N1 LSB-first
 2. **SPI Master** (14 words), full-duplex modes 0–3
 3. **I²C Master** (21 words), hardware open-drain with active SCL clock-stretching support

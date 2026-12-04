@@ -29,7 +29,7 @@ def _pinbus(value, base, width, bits):
 @dataclass
 class Engine:
     clkdiv: int = 1
-    execctrl: int = 63 << 6
+    execctrl: int = (isa.IMEM_DEPTH - 1) << 6
     pinctrl: int = 0
     btu_cfg: int = 0
     crc_poly: int = 0
@@ -176,10 +176,10 @@ class ProtoCoreCoreModel:
                 if _bit(val, k + 8):
                     e.btu_flag = False
         elif addr == g["IMEM_ADDR"]:
-            self.imem_addr = val & 63
+            self.imem_addr = val & (isa.IMEM_DEPTH - 1)
         elif addr == g["IMEM_DATA"]:
             self.imem[self.imem_addr] = val
-            self.imem_addr = (self.imem_addr + 1) & 63
+            self.imem_addr = (self.imem_addr + 1) & (isa.IMEM_DEPTH - 1)
         elif addr == g["OD_MASK"]:
             self.od = val
         elif addr == g["PIN_OWNER_LO"]:
@@ -193,7 +193,8 @@ class ProtoCoreCoreModel:
             if offset == r["CLKDIV"]:
                 e.clkdiv = val
             elif offset == r["EXECCTRL"]:
-                e.execctrl = val
+                mask = isa.IMEM_DEPTH - 1
+                e.execctrl = (val & 0xf000) | (((val >> 6) & mask) << 6) | (val & mask)
             elif offset == r["PINCTRL"]:
                 e.pinctrl = val
             elif offset == r["TX_FIFO"] and len(e.tx) < isa.FIFO_DEPTH:
@@ -269,7 +270,8 @@ class ProtoCoreCoreModel:
         inputs = ((pins | pins << 16) >> inbase) & 255
         old_side = _bit(e.out, e.pinctrl >> 8 & 15)
         jump_pin = _bit(pins, e.pinctrl >> 12)
-        next_pc = e.execctrl & 63 if e.pc == (e.execctrl >> 6 & 63) else (e.pc + 1) & 63
+        mask = isa.IMEM_DEPTH - 1
+        next_pc = e.execctrl & mask if e.pc == (e.execctrl >> 6 & mask) else (e.pc + 1) & mask
         irq_set = irq_clear = 0
         if op == isa.OPCODES["JMP"]:
             cond = delay
@@ -280,7 +282,7 @@ class ProtoCoreCoreModel:
             if cond == 4:
                 e.y = (e.y - 1) & 255
             if taken:
-                next_pc = a & 63
+                next_pc = a & mask
                 if cond == 7:
                     e.timeout_flag = e.btu_flag = False
             delay = a >> 6
@@ -337,7 +339,7 @@ class ProtoCoreCoreModel:
                 elif sel == 3:
                     e.y = bits
                 elif sel == 5:
-                    next_pc = bits & 63
+                    next_pc = bits & mask
                 elif sel == 6:
                     e.feed_crc(bits & 1, force=True)
                 e.osr = e.osr >> n if right else (e.osr << n) & 255
@@ -377,7 +379,7 @@ class ProtoCoreCoreModel:
             elif sel == 3:
                 e.oe = _pinbus(e.oe, outbase, 8, bits)
             elif sel == 4:
-                next_pc = bits & 63
+                next_pc = bits & mask
             elif sel == 5:
                 e.isr, e.isr_cnt = bits, 0
             elif sel == 6:

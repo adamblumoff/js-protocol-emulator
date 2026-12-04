@@ -3,7 +3,7 @@
 An open-source, reprogrammable protocol emulator ASIC designed for the **Jane Street Protocol Emulator ASIC Competition** on **Tiny Tapeout IHP 130nm CMOS5L (`8x4` tiles)**.
 
 ## Architecture at a Glance
-- **4 PIO-style single-cycle pin engines (`SM0`–`SM3`)** sharing a 64 × 16-bit instruction store with zero-overhead hardware `.wrap_target`/`.wrap` loops, 2-bit side-set (`0`, `1`, `toggle`), inline delays, `WAIT` with timeout/edge detect, and 12-bit edge-resync clock dividers.
+- **4 PIO-style single-cycle pin engines (`SM0`–`SM3`)** sharing a 32 × 16-bit instruction store with zero-overhead hardware `.wrap_target`/`.wrap` loops, 2-bit side-set (`0`, `1`, `toggle`), inline delays, `WAIT` with timeout/edge detect, and 12-bit edge-resync clock dividers.
 - **Protocol-agnostic Bitstream Transform Units (BTU):** Programmable 1–16-bit LFSR/CRC, configurable run-length bit stuffer/destuffer (USB 6-bit, CAN 5-bit), and NRZ/NRZI/Manchester/differential line coder — turning Low-Speed USB and 10BASE-T TX into pure firmware programs.
 - **Host-free Inter-Engine Bridging & Passive Pin Tap:** Linked FIFOs allow one engine's RX FIFO to feed another engine's TX directly in silicon, while passive internal pin tapping + a 16-bit cycle timestamp counter enable concurrent live sniffing.
 - **Single-Clock Host SPI Loader (`ui_in[2:0]` / `uo_out[0]`):** Keeps all 8 `uio[7:0]` pads free for bidirectional protocols, with per-pin hardware open-drain safety (`uio_out[i]` tied to `0` when enabled).

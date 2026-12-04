@@ -68,11 +68,11 @@ def held(values, cycles):
 
 
 def test_instruction_encoding_and_relocation():
-    p = assemble(".origin 0x3d\n.wrap_target\nagain: SET X, 31 side tog [7] ; test\n"
+    p = assemble(".origin 0x1d\n.wrap_target\nagain: SET X, 31 side tog [7] ; test\n"
                  " JMP X-- again [3] side 0 # back\n.wrap\n IRQ STAMP HI")
-    assert p.words == [0xffff & (0xe000 | 3 << 11 | 7 << 8 | 2 << 5 | 31), 0x0afd, 0xc031]
-    assert (p.origin, p.wrap_bot, p.wrap_top) == (61, 61, 62)
-    assert p.labels == {"again": 61} and p.source_map == {61: 3, 62: 4, 63: 6}
+    assert p.words == [0xffff & (0xe000 | 3 << 11 | 7 << 8 | 2 << 5 | 31), 0x0add, 0xc031]
+    assert (p.origin, p.wrap_bot, p.wrap_top) == (29, 29, 30)
+    assert p.labels == {"again": 29} and p.source_map == {29: 3, 30: 4, 31: 6}
 
 
 def test_every_machine_word_disassembly_round_trip():
@@ -84,7 +84,7 @@ def test_every_machine_word_disassembly_round_trip():
     "", "OUT PINS, 0", "OUT PINS, 9", "SET PINS, 32", "JMP start", "JMP 64",
     "JMP 0 [4]", "IRQ SET 16", "MOV X, MAYBE", "IN X, 1 side 2", "WAIT 2 PIN 0",
     "PULL TS_LO", "PULL BLOCK NOBLOCK", "PUSH TS_LO TS_HI", ".wrap\nSET X, 3",
-    "a: SET X, 1\nA: JMP 0", ".origin 63\nSET X, 0\nSET X, 1", "IRQ STAMP HELLO",
+    "a: SET X, 1\nA: JMP 0", ".origin 31\nSET X, 0\nSET X, 1", "IRQ STAMP HELLO",
 ])
 def test_invalid_assembly(source):
     with pytest.raises(ValueError):
@@ -268,48 +268,55 @@ def test_ethernet_complete_frame_at_10_mbps():
 
 
 def test_ethernet_linked_feeder_runs_whole_frame_without_host_writes():
-    # An on-chip producer emits the alternating payload in runs. The two
-    # exceptions cover the SFD and first octet of the unicast source MAC.
-    # A second peer holds the FCS tail across its two four-byte FIFOs.
+    # A 15-word on-chip RLE producer + shared 3-word FIFO relay (32 IMEM words
+    # total with eth_10baset_tx) emits a complete 64-byte CRC-32 Ethernet frame
+    # at 10 Mb/s across linked on-chip FIFOs with zero host writes during TX.
     p = program("eth_10baset_tx")
     body = bytearray([0x55] * 60)
-    body[6] = 0x54
     frame = bytes(body) + zlib.crc32(body).to_bytes(4, "little")
     words = ethernet_words(frame)
     alternating = [0x58, 0xa2]
-    assert list(words[:-8]) == ([0x29, 0xa2] + alternating * 5 + [0xd8, 0xa2] + alternating * 4 +
-                                [0x18, 0xa2] + alternating * 42 + [0x58])
-    lines = [f".origin {len(p.words)}", "producer: PULL", "MOV ISR, OSR", "PUSH",
-             "PULL", "MOV ISR, OSR", "PUSH", "SET Y, 24", "SET Y_HI, 2"]
-    for i, (count, exception) in enumerate([(5, 0xd8), (4, 0x18), (42, None)]):
-        lines += [f"SET X, {(count-1) & 31}"]
-        if count > 32:
-            lines += [f"SET X_HI, {(count-1) >> 5}"]
-        lines += [f"pair{i}: MOV ISR, Y", "PUSH", "MOV ISR, OSR", "PUSH", f"JMP X-- pair{i}"]
-        if exception is not None:
-            lines += [f"SET X, {exception & 31}"]
-            if exception >> 5:
-                lines += [f"SET X_HI, {exception >> 5}"]
-            lines += ["MOV ISR, X", "PUSH", "MOV ISR, OSR", "PUSH"]
-    lines += ["MOV ISR, Y", "PUSH", "tail: PULL", "MOV ISR, OSR", "PUSH", "JMP tail",
-              "relay: PULL", "MOV ISR, OSR", "relayend: PUSH"]
-    feeder = assemble("\n".join(lines))
+    assert list(words[:-9]) == ([0x29, 0xa2] + alternating * 5 + [0xd8, 0xa2] + alternating * 47)
+    assert words[-9] == 0x58
+    feeder = assemble(f"""
+        .origin {len(p.words)}
+        .wrap_target
+        SET Y, 2
+        SET Y_HI, 5
+        rle: PULL
+        OUT X, 8
+        JMP X-- emit
+        tail: PULL
+        MOV ISR, OSR
+        tailend: PUSH
+        JMP tail
+        emit: PULL
+        lp: MOV ISR, OSR
+        PUSH
+        MOV ISR, Y
+        PUSH
+        JMP X-- lp
+        .wrap
+    """)
+    assert len(p.words) + len(feeder.words) == isa.IMEM_DEPTH
     m = ProtoCoreCoreModel()
     m.load_program(p)
     m.load_program(feeder)
     d = DirectDriver(m)
+    # SM0: Ethernet TX <- SM1: RLE producer <- SM2: relay <- SM3: relay
     d.configure(0, p.wrap_bot, p.wrap_top, clkdiv=2, btu_cfg=2, out_right=True, tx_src=1)
-    d.configure(1, feeder.labels["producer"], feeder.labels["relay"]-1, tx_src=1)
-    d.configure(2, feeder.labels["relay"], feeder.labels["relayend"])
-    m.write_reg(0, 0x76)
-    put(m, words[:2], 2)
-    for _ in range(24):
-        m.step()
-    put(m, words[-8:-4], 2)
-    for _ in range(16):
-        m.step()
-    put(m, words[-4:], 2)
-    m.write_reg(0, 7)
+    d.configure(1, feeder.wrap_bot, feeder.wrap_top, tx_src=1)
+    d.configure(2, feeder.labels["tail"], feeder.labels["tailend"], tx_src=1)
+    d.configure(3, feeder.labels["tail"], feeder.labels["tailend"])
+    # Start SM1/SM2/SM3 (holding SM0 stopped) to prime the RLE commands and tail bytes.
+    m.write_reg(0, 0xee)
+    stream = [1, 0x29, 5, 0x58, 1, 0xd8, 47, 0x58, 0] + list(words[-9:])
+    for i in range(0, len(stream), 4):
+        put(m, stream[i:i + 4], 3)
+        for _ in range(32):
+            m.step()
+    # Now release SM0: the entire 64-byte frame + preamble + SFD + FCS transmits with zero host writes!
+    m.write_reg(0, 0x0f)
     bits = [b for byte in b"\x55"*7 + b"\xd5" + frame for b in lsb(byte)]
     trace = []
     for _ in range(4 * len(bits) + 24):
@@ -387,9 +394,9 @@ def test_rp2350_driver_over_synchronized_spi():
     bus = SpiPins(m)
     d = ProtoCoreDriver(bus, bus)
     assert d.read_reg(isa.GLOBAL_REGS["VERSION"]) == 0x5043
-    assert d.read_reg(isa.GLOBAL_REGS["CAPABILITY"]) == 0x4401
+    assert d.read_reg(isa.GLOBAL_REGS["CAPABILITY"]) == ((isa.IMEM_DEPTH // 16) << 12 | isa.NUM_ENGINES << 8 | 1)
     assert d.read_reg(isa.GLOBAL_REGS["STATUS"]) == 0xf0f0
-    p = assemble(".origin 51\nPULL\nMOV ISR, OSR\nPUSH")
+    p = assemble(".origin 27\nPULL\nMOV ISR, OSR\nPUSH")
     d.upload(p.words, p.origin)
     d.configure(3, p.wrap_bot, p.wrap_top)
     d.enable(3, restart=True)
@@ -401,11 +408,12 @@ def test_rp2350_driver_over_synchronized_spi():
     assert not d.put(3, 99)
     d.enable(3, run=False, restart=True)
     assert d.read_reg(isa.sm_reg(3, isa.SM_REGS["TX_FIFO"])) == 0
-    d.write_reg(isa.GLOBAL_REGS["IMEM_ADDR"], 63)
+    last_addr = isa.IMEM_DEPTH - 1
+    d.write_reg(isa.GLOBAL_REGS["IMEM_ADDR"], last_addr)
     bus.value(0)
     bus.write(bytes.fromhex("84 12 34 ab cd"))
     bus.value(1)
-    assert m.imem[63] == 0x1234 and m.imem[0] == 0xabcd
+    assert m.imem[last_addr] == 0x1234 and m.imem[0] == 0xabcd
     assert d.read_reg(isa.GLOBAL_REGS["IMEM_ADDR"]) == 1
     # Deselect mid-write, then issue a fresh frame.
     bus.value(0)

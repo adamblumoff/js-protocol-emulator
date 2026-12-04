@@ -359,7 +359,7 @@ async def test_reset_spi_and_imem_readback(dut):
     # Register write/readback including reserved-bit masking.
     for addr, value, expect in ((G["OD_MASK"], 0xa55a, 0xa55a), (G["PIN_OWNER_LO"], 0x1234, 0x1234),
                                 (G["PIN_OWNER_HI"], 0xffff, 0x3fff), (reg(2, "CLKDIV"), 0x8123, 0x8123),
-                                (reg(1, "EXECCTRL"), 0xc7ff, 0xc7ff), (reg(3, "PINCTRL"), 0xbeef, 0xbeef),
+                                (reg(1, "EXECCTRL"), 0xcfff, 0xc7df), (reg(3, "PINCTRL"), 0xbeef, 0xbeef),
                                 (reg(0, "BTU_CFG"), 0xffff, 0x3fff), (reg(3, "CRC_POLY"), 0x8005, 0x8005)):
         await chip.write(addr, value)
         assert await chip.read(addr) == expect, f"reg {addr:#x}"
@@ -377,19 +377,20 @@ async def test_reset_spi_and_imem_readback(dut):
         got = await chip.read(G["IMEM_DATA"])
         assert got == word, f"IMEM[{pc}] read {got:04x}, wrote {word:04x}"
     chip.half = 3
-    # Burst across the end of memory wraps 63 -> 0.
-    await chip.write(G["IMEM_ADDR"], 63)
+    # Burst across the end of memory wraps IMEM_DEPTH-1 -> 0.
+    last_addr = isa.IMEM_DEPTH - 1
+    await chip.write(G["IMEM_ADDR"], last_addr)
     await chip.burst(G["IMEM_DATA"], [0x1234, 0xabcd])
     assert await chip.read(G["IMEM_ADDR"]) == 1
-    words[63], words[0] = 0x1234, 0xabcd
+    words[last_addr], words[0] = 0x1234, 0xabcd
     # A frame deselected after 12 bits must not write anything.
     await chip.spi([G["OD_MASK"] | 128, 0xff, 0xff], abort_after=12)
     assert await chip.read(G["OD_MASK"]) == 0
 
     async def echo_roundtrip():
-        echo = assemble(".origin 51\nPULL\nMOV ISR, OSR\nPUSH")
+        echo = assemble(".origin 27\nPULL\nMOV ISR, OSR\nPUSH")
         await chip.load(echo)
-        await chip.configure(3, 51, 53)
+        await chip.configure(3, 27, 29)
         await chip.enable(3, restart=True)
         await chip.burst(reg(3, "TX_FIFO"), [0, 0x55, 0xff, 0x81])
         got = [await chip.get(3) for _ in range(5)]
@@ -419,7 +420,7 @@ async def test_reset_spi_and_imem_readback(dut):
     assert await chip.read(G["IMEM_ADDR"]) == 0
     assert await chip.read(reg(3, "TX_FIFO")) == 0
     # IMEM is not reset (area); its contents survive.
-    for pc in (1, 2, 50, 54, 62):
+    for pc in (1, 2, 15, 26, 30):
         await chip.write(G["IMEM_ADDR"], pc)
         assert await chip.read(G["IMEM_DATA"]) == words[pc]
     await echo_roundtrip()
@@ -899,9 +900,11 @@ async def test_concurrent_bridge_and_sniffer(dut):
 
 
 # ---------------------------------------------------------------------- lockstep soak
-def random_instruction(rng, lo=0, hi=63, pc=None):
+def random_instruction(rng, lo=0, hi=None, pc=None):
     """Constrained-random word biased toward pad activity. Jumps mostly stay in lo..hi
     and never target their own address (an absorbing self-loop)."""
+    if hi is None:
+        hi = isa.IMEM_DEPTH - 1
     if rng.random() < 0.03:
         return rng.randrange(65536)  # includes reserved encodings
     op = rng.choice((0, 0, 1, 2, 3, 3, 3, 4, 5, 5, 6, 7, 7, 7))
@@ -909,7 +912,7 @@ def random_instruction(rng, lo=0, hi=63, pc=None):
     delay = rng.choice((0, 0, 0, 1, 2, 3, 7))
     target = pc
     while target == pc:
-        target = rng.randrange(lo, hi + 1) if rng.random() < 0.85 else rng.randrange(64)
+        target = rng.randrange(lo, hi + 1) if rng.random() < 0.85 else rng.randrange(isa.IMEM_DEPTH)
     if op == 0:  # JMP: [10:8] condition, [7:6] delay
         return side << 11 | rng.randrange(8) << 8 | rng.randrange(4) << 6 | target
     if op == 1:  # WAIT, mostly with timeout so programs keep moving
@@ -938,10 +941,11 @@ def random_instruction(rng, lo=0, hi=63, pc=None):
 
 
 def random_image(rng):
-    """Four 16-word regions, one per engine, each opened with SET PINDIRS."""
+    """Four equal regions of IMEM, one per engine, each opened with SET PINDIRS."""
+    region = isa.IMEM_DEPTH // 4
     image = []
     for k in range(4):
-        lo, hi = 16 * k, 16 * k + 15
+        lo, hi = region * k, region * k + region - 1
         image.append(7 << 13 | 1 << 5 | rng.randrange(32))
         image += [random_instruction(rng, lo, hi, pc) for pc in range(lo + 1, hi + 1)]
     return image
@@ -951,17 +955,18 @@ def random_config(rng):
     """Random engine/pin configuration. Pin owners are drawn first; each engine then
     mostly places its outputs and side-set pin on pads it owns, so its activity is
     visible at the chip boundary."""
+    region = isa.IMEM_DEPTH // 4
     owners = [rng.randrange(4) for _ in range(15)]
     owned = [[p for p in range(15) if owners[p] == k] or [15] for k in range(4)]
     engines = []
     for k in range(4):
-        bot = 16 * k + rng.randrange(4)
+        bot = region * k + rng.randrange(2)
         clkdiv = rng.choice((0, 1, 1, 1, 2, 3))
         if rng.random() < 0.25:
             clkdiv |= 0x8000 | rng.randrange(4) << 12  # resync on a selected input edge
         mine = owned[k]
         engines.append(dict(
-            wrap_bot=bot, wrap_top=rng.randrange(bot + 4, 16 * k + 16), clkdiv=clkdiv,
+            wrap_bot=bot, wrap_top=rng.randrange(bot + 3, region * k + region), clkdiv=clkdiv,
             in_base=rng.randrange(16),
             out_base=rng.choice(mine) if rng.random() < 0.8 else rng.randrange(16),
             sideset_pin=rng.choice(mine) if rng.random() < 0.8 else rng.randrange(16),
@@ -1037,8 +1042,8 @@ async def test_lockstep_random_differential(dut):
                 await chip.write(rng.choice((G["OD_MASK"], G["PIN_OWNER_LO"], G["PIN_OWNER_HI"])),
                                  rng.randrange(65536))
             elif r < 0.975:
-                await chip.write(G["IMEM_ADDR"], rng.randrange(64))
-                await chip.write(G["IMEM_DATA"], random_instruction(rng, 0, 63))
+                await chip.write(G["IMEM_ADDR"], rng.randrange(isa.IMEM_DEPTH))
+                await chip.write(G["IMEM_DATA"], random_instruction(rng, 0, isa.IMEM_DEPTH - 1))
             else:  # deselect mid-frame
                 await chip.spi([rng.randrange(256) for _ in range(3)], abort_after=rng.randrange(1, 24))
         chip.half = 3

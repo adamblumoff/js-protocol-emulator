@@ -3,7 +3,7 @@
 `define PROTOCORE_ISA_DEFS_VH
 
 `define PC_NUM_ENGINES  4
-`define PC_IMEM_DEPTH   64
+`define PC_IMEM_DEPTH   32
 `define PC_FIFO_DEPTH   4
 
 // Side-set modes (instr[12:11])
