@@ -216,7 +216,8 @@ class ProtoCoreCoreModel:
             return self.irq_flags | sum((int(e.timeout_flag) << 4 | int(e.btu_flag) << 8) << k
                                         for k, e in enumerate(self.engines))
         global_values = {"CTRL": self.run, "IMEM_ADDR": self.imem_addr,
-                         "IMEM_DATA": self.imem[self.imem_addr], "OD_MASK": self.od,
+                         "IMEM_DATA": self.imem[self.engines[0].pc if self.run & 1 else self.imem_addr],
+                         "OD_MASK": self.od,
                          "PIN_OWNER_LO": self.owner_lo, "PIN_OWNER_HI": self.owner_hi,
                          "TS_CNT": self.ts_cnt, "VERSION": 0x5043,
                          "CAPABILITY": isa.IMEM_DEPTH // 16 << 12 | isa.NUM_ENGINES << 8 | 1}
