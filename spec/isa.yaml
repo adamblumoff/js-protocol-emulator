@@ -1,0 +1,191 @@
+# ProtoCore ISA & Register Map Specification (Single Source of Truth)
+# Used to generate:
+#   - src/isa_defs.vh      (Verilog constants for RTL & formal proofs)
+#   - tools/protocore_isa.py (Python constants, assembler, disassembler, golden ISS)
+#   - docs/ISA.md          (Human-readable ISA reference)
+
+meta:
+  name: ProtoCore
+  version: "1.0"
+  num_engines: 4
+  imem_depth: 64
+  instr_width: 16
+  fifo_depth: 4
+  data_width: 8
+  max_clock_hz: 50000000
+
+encoding:
+  opcode_bits: [15, 13]
+  sideset_bits: [12, 11]
+  delay_bits: [10, 8]
+  operand_bits: [7, 0]
+
+sideset:
+  NONE:   0  # Do not modify sideset pin
+  LOW:    1  # Drive sideset pin = 0
+  HIGH:   2  # Drive sideset pin = 1
+  TOGGLE: 3  # Toggle sideset pin
+
+opcodes:
+  JMP:
+    code: 0
+    summary: "Conditional or unconditional jump to 6-bit PC target."
+    fields:
+      cond:  [10, 8]
+      delay: [7, 6]
+      addr:  [5, 0]
+    conditions:
+      ALWAYS:   0  # Always jump
+      NOT_X:    1  # Jump if X == 0
+      X_DEC:    2  # Jump if X != 0, post-decrement X
+      NOT_Y:    3  # Jump if Y == 0
+      Y_DEC:    4  # Jump if Y != 0, post-decrement Y
+      PIN:      5  # Jump if jmp_pin == 1
+      NOT_OSRE: 6  # Jump if OSR has bits remaining (osr_cnt < 8)
+      FLAG:     7  # Jump if timeout_flag or btu_flag is set (clears on branch)
+
+  WAIT:
+    code: 1
+    summary: "Stall until pin, IRQ, or edge condition is met (optional timeout via Y)."
+    fields:
+      pol:     [7, 7]
+      src:     [6, 5]
+      timeout: [4, 4]
+      index:   [3, 0]
+    sources:
+      REL_PIN: 0  # Input pin (in_base + index) & 0xF equals pol
+      ABS_PIN: 1  # Input pin index directly equals pol
+      IRQ:     2  # Shared irq_flags[index[1:0]] equals pol (auto-clears if pol=1 and index[3]=1)
+      EDGE:    3  # Rising (pol=1) or falling (pol=0) edge on input pin (in_base + index[2:0])
+
+  IN:
+    code: 2
+    summary: "Shift 1..8 bits from source into ISR (optionally via BTU decoder/CRC)."
+    fields:
+      src:   [7, 5]
+      btu:   [4, 4]
+      count: [3, 0]  # 0 means 8 bits; 1..7 means 1..7 bits
+    sources:
+      PINS:   0  # Sampled input pins starting at in_base
+      X:      1  # Scratch register X
+      Y:      2  # Scratch register Y
+      "NULL": 3  # Constant 0 bits
+      ISR:    4  # ISR self-shift
+      OSR:    5  # OSR bits
+      CRC_LO: 6  # BTU CRC[7:0]
+      TS_LO:  7  # Global timestamp[7:0]
+
+  OUT:
+    code: 3
+    summary: "Shift 1..8 bits out of OSR to destination (optionally via BTU coder/CRC)."
+    fields:
+      dst:   [7, 5]
+      btu:   [4, 4]
+      count: [3, 0]  # 0 means 8 bits; 1..7 means 1..7 bits
+    destinations:
+      PINS:     0  # Drive output pins starting at out_base
+      PINDIRS:  1  # Drive output enables (1=out, 0=in) starting at out_base
+      X:        2  # Load into X
+      Y:        3  # Load into Y
+      "NULL":   4  # Discard bits
+      PC:       5  # Computed jump (PC <= low 6 bits)
+      CRC_FEED: 6  # Feed bit directly to BTU CRC without changing pins
+      DIFF:     7  # Drive complementary pair on out_base (bit) and out_base+1 (~bit)
+
+  FIFO:
+    code: 4
+    summary: "PUSH ISR to RX FIFO or PULL TX FIFO (or linked peer RX FIFO) into OSR."
+    fields:
+      is_pull: [7, 7]  # 0=PUSH, 1=PULL
+      cond:    [6, 6]  # 1=IFFULL (push) / IFEMPTY (pull)
+      block:   [5, 5]  # 1=stall until ready, 0=non-blocking
+      special: [4, 0]  # For PUSH: 1=push TS_LO, 2=push TS_HI, 3=push CRC_LO, 4=push CRC_HI
+
+  MOV:
+    code: 5
+    summary: "Copy register/pins/status/CRC/timestamp with optional bit transform."
+    fields:
+      dst: [7, 5]
+      op:  [4, 3]
+      src: [2, 0]
+    destinations:
+      PINS:    0
+      X:       1
+      Y:       2
+      PINDIRS: 3
+      PC:      4
+      ISR:     5
+      OSR:     6
+      CRC_RST: 7  # Reload BTU CRC from CRC_INIT and clear line coder/stuffer
+    ops:
+      NONE:   0
+      INVERT: 1
+      BITREV: 2
+      HI_BYTE: 3  # Select high byte when src is CRC_LO or TS_LO
+    sources:
+      PINS:   0
+      X:      1
+      Y:      2
+      "NULL": 3
+      STATUS: 4  # {4'b0, btu_flag, timeout_flag, rx_empty, tx_empty}
+      ISR:    5
+      OSR:    6
+      CRC_TS: 7  # op[0]=0 -> CRC_LO/HI, op[0]=1 -> TS_LO/HI
+
+  IRQ:
+    code: 6
+    summary: "Set/clear/wait shared IRQ flags, reset BTU, or hard-resync clock divider."
+    fields:
+      clear: [7, 7]
+      wait:  [6, 6]
+      mode:  [5, 4]
+      index: [3, 0]
+    modes:
+      FLAG:      0  # Set/clear/wait irq_flags[index[1:0]]
+      BTU_RST:   1  # Reset BTU CRC/NRZI/stuff counter
+      RESYNC:    2  # Reset engine clkdiv counter phase
+      STAMP:     3  # Capture TS_LO into ISR (index[0]=1 captures TS_HI)
+
+  SET:
+    code: 7
+    summary: "Write 5-bit immediate to pins, pindirs, X, Y, BTU control, or extended delay."
+    fields:
+      dst: [7, 5]
+      imm: [4, 0]
+    destinations:
+      PINS:      0  # Set up to 5 output pins starting at out_base
+      PINDIRS:   1  # Set up to 5 output enables starting at out_base
+      X:         2  # X <= {3'b0, imm}
+      Y:         3  # Y <= {3'b0, imm}
+      X_HI:      4  # X[7:5] <= imm[2:0] (keeps X[4:0])
+      Y_HI:      5  # Y[7:5] <= imm[2:0] (keeps Y[4:0])
+      SE0:       6  # Drive both out_base and out_base+1 to imm[1:0] (e.g. 00=USB SE0, 10=J, 01=K)
+      DELAY_EXT: 7  # Stall for (imm + 1) * 4 engine cycles
+
+registers:
+  global:
+    CTRL:         0x00  # [3:0] sm_run, [7:4] sm_restart, [11:8] sm_clkdiv_rst, [12] ts_rst
+    STATUS:       0x01  # [3:0] tx_full, [7:4] tx_empty, [11:8] rx_full, [15:12] rx_empty
+    IRQ_REG:      0x02  # R: {4'b0, btu_flags, timeout_flags, irq_flags}; W: clr/set
+    IMEM_ADDR:    0x03  # [5:0] auto-incrementing IMEM pointer
+    IMEM_DATA:    0x04  # R/W 16-bit instruction at IMEM_ADDR (write auto-increments)
+    OD_MASK:      0x05  # [7:0] open-drain mask for uio[7:0], [15:8] output invert mask
+    PIN_OWNER_LO: 0x06  # 2b/pin owner SM for uio[7:0]
+    PIN_OWNER_HI: 0x07  # 2b/pin owner SM for uo_out[7:1]
+    TS_CNT:       0x08  # RO 16-bit free-running cycle timestamp counter
+    VERSION:      0x09  # RO 16'h5043 ("PC")
+    CAPABILITY:   0x0A  # RO {4'(IMEM_DEPTH/16), 4'(NUM_ENGINES), 8'h01}
+
+  per_engine_base: 0x10
+  per_engine_stride: 0x10
+  per_engine:
+    CLKDIV:   0x00  # [11:0] divider (0/1=div1), [15] resync_en, [14] resync_rising, [13:12] resync_pin_off
+    EXECCTRL: 0x01  # [5:0] wrap_bot, [11:6] wrap_top, [13:12] tx_src, [14] out_shift_right, [15] in_shift_right
+    PINCTRL:  0x02  # [3:0] out_base, [7:4] in_base, [11:8] sideset_pin, [15:12] jmp_pin
+    TX_FIFO:  0x03  # W: push byte [7:0]; R: {5'b0, tx_cnt[2:0], 5'b0, rx_cnt[2:0]}
+    RX_FIFO:  0x04  # R: {7'b0, rx_valid, rx_byte[7:0]} (pops FIFO if non-empty)
+    PC_STATE: 0x05  # R: {2'b0, pc[5:0], x_reg[7:0]}
+    BTU_CFG:  0x06  # [1:0] line_mode, [4:2] stuff_len, [5] auto_stuff, [6] crc_en, [7] crc_lsb, [11:8] crc_w_m1, [12] nrzi_inv, [13] tap_internal
+    CRC_POLY: 0x07  # 16-bit programmable CRC polynomial
+    CRC_INIT: 0x08  # 16-bit programmable CRC seed (write also resets CRC state)
+    CRC_VAL:  0x09  # RO live 16-bit CRC register

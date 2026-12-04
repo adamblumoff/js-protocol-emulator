@@ -1,0 +1,25 @@
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+cover: mode cover
+depth 12
+timeout 28
+
+[engines]
+smtbmc yices
+
+[script]
+read_verilog -formal -I. proto_engine.v
+proc
+expose pc_fifo/w:mem
+read_verilog -formal -sv pc_fifo_formal.sv
+prep -top pc_fifo_formal
+check -assert
+
+[files]
+../src/isa_defs.vh
+../src/proto_engine.v
+pc_fifo_formal.sv

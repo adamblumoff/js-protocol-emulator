@@ -1,0 +1,26 @@
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+cover: mode cover
+depth 20
+timeout 28
+
+[engines]
+smtbmc yices
+
+[script]
+read_verilog -formal -I. proto_engine.v bitstream_unit.v
+proc
+expose proto_engine/w:delay_cnt proto_engine/w:div_cnt proto_engine/w:y_reg proto_engine/w:ss_pin proto_engine/w:isr_cnt proto_engine/w:osr_cnt proto_engine/w:pins proto_engine/w:in_rot proto_engine/w:prev_rot
+read_verilog -formal -sv -I. engine_stall_formal.sv
+prep -top engine_stall_formal
+check -assert
+
+[files]
+../src/isa_defs.vh
+../src/proto_engine.v
+../src/bitstream_unit.v
+engine_stall_formal.sv

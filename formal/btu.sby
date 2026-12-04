@@ -1,0 +1,25 @@
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+cover: mode cover
+depth 12
+timeout 28
+
+[engines]
+smtbmc yices
+
+[script]
+read_verilog -formal -I. bitstream_unit.v
+proc
+expose bitstream_unit/w:tx_run bitstream_unit/w:rx_run bitstream_unit/w:tx_last bitstream_unit/w:rx_last bitstream_unit/w:manch_ph bitstream_unit/w:nrzi_tx
+read_verilog -formal -sv btu_formal.sv
+prep -top btu_formal
+check -assert
+
+[files]
+../src/isa_defs.vh
+../src/bitstream_unit.v
+btu_formal.sv
