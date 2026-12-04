@@ -130,16 +130,13 @@ module protocore_top #(
   // ------------------------------------------------------------------ instruction memory
   // Not reset (area); the host loads it before setting sm_run. Engines see 0
   // instead of imem[pc] while stopped so unloaded words never propagate.
-  // Host IMEM_DATA readback shares engine 0's read port (active when SM0 is
-  // halted), eliminating a fifth 64:1x16-bit read mux tree and cutting routing
-  // congestion on 5-metal-layer IHP CMOS5L.
   reg [15:0] imem [0:IMEM_DEPTH-1];
 
   always @(posedge clk) begin
     if (wr_idata) imem[imem_addr] <= reg_wdata;
   end
 
-  wire [15:0] imem_host_rd;
+  wire [15:0] imem_host_rd = imem[imem_addr];
 
   // ------------------------------------------------------------------ engines
   reg  [7:0]  uio_out_r;
@@ -172,12 +169,7 @@ module protocore_top #(
 
       wire [5:0]  pc_k;
       wire [1:0]  tx_src_k;
-      wire [5:0]  rd_addr_k = (k == 0 && !sm_run[0]) ? imem_addr : pc_k;
-      wire [15:0] rd_word_k = imem[rd_addr_k];
-      wire [15:0] instr_k   = sm_run[k] ? rd_word_k : 16'd0;
-      if (k == 0) begin : g_host_imem_rd
-        assign imem_host_rd = rd_word_k;
-      end
+      wire [15:0] instr_k = sm_run[k] ? imem[pc_k] : 16'd0;
       wire        sel_k   = (reg_addr[6:4] == SEL);
       wire [1:0]  tgt_k   = KID + tx_src_k;
       wire [7:0]  link_data_k = rx_head_all[8*tgt_k +: 8];
