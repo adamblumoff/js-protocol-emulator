@@ -3,7 +3,7 @@ project:
   title:        "ProtoCore — General-Purpose Protocol Emulator ASIC"
   author:       "Adam Blumoff"
   discord:      ""
-  description:  "4-engine PIO-style programmable protocol emulator with linked FIFOs, passive pin tap, open-drain I/O, and programmable CRC/NRZI/Manchester/bit-stuffing bitstream primitives."
+  description:  "4-engine PIO-style programmable protocol emulator with banked IMEM, two IHP SRAM banks, FIFO<->SRAM DMA, CRC-32, RLE logic analyzer, fractional DPLL clocking, and USB/Ethernet-ready bitstream primitives."
   language:     "Verilog"
   clock_hz:     40000000
 
@@ -14,9 +14,15 @@ project:
 
   source_files:
     - "project.v"
+    - "sram_bb.v"
     - "host_spi.v"
     - "bitstream_unit.v"
     - "proto_engine.v"
+    - "sram_port.v"
+    - "crc32_unit.v"
+    - "dma_engine.v"
+    - "logic_analyzer.v"
+    - "mem_subsys.v"
     - "protocore_top.v"
 
 pinout:

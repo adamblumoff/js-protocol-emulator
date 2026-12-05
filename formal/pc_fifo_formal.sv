@@ -3,21 +3,23 @@ module pc_fifo_formal(input wire clk);
   (* anyseq *) reg [7:0] din;
   (* anyseq *) reg select_first, select_second;
 
+  // v2: DEPTH = 8 with a 4-bit count (a 3-bit count would wrap to 0 when full).
+  localparam integer D = 8;
   wire [7:0] dout;
   wire empty, full;
-  wire [2:0] count;
-  wire [31:0] mem;
-  pc_fifo dut (.*);
+  wire [3:0] count;
+  wire [8*D-1:0] mem;
+  pc_fifo dut (.*);  // default DEPTH = 8 (keeps the module name for `expose`)
 
   // The reference decides which requests are accepted from the interface contract.
   wire active = rst_n && !clr;
   wire take_pop = pop && count != 0;
-  wire take_push = push && (count < 4 || take_pop);
-  wire [2:0] insert_pos = count - take_pop;
+  wire take_push = push && (count < D || take_pop);
+  wire [3:0] insert_pos = count - take_pop;
 
   localparam IDLE = 2'd0, PENDING = 2'd1, POPPED = 2'd2;
   reg [1:0] first_state, second_state;
-  reg [2:0] first_pos, second_pos;
+  reg [3:0] first_pos, second_pos;
   reg [7:0] first_byte, second_byte;
 
   // Track an arbitrary pair of accepted writes in one reset/clear epoch.
@@ -47,9 +49,9 @@ module pc_fifo_formal(input wire clk);
     end
   end
 
-  // The DUT shifts its storage. This modulo-four reference cursor witnesses
+  // The DUT shifts its storage. This modulo-eight reference cursor witnesses
   // wrap-around through a continued stream of accepted writes.
-  reg [1:0] write_index;
+  reg [2:0] write_index;
   reg wrapped;
   always @(posedge clk) begin
     if (!active) begin
@@ -57,7 +59,7 @@ module pc_fifo_formal(input wire clk);
       wrapped <= 0;
     end else if (take_push) begin
       write_index <= write_index + 1'b1;
-      if (write_index == 3) wrapped <= 1;
+      if (write_index == 7) wrapped <= 1;
     end
   end
 
@@ -67,15 +69,15 @@ module pc_fifo_formal(input wire clk);
     if (!past_valid) assume (!rst_n);
 
     if (past_valid) begin
-      bounded_count: assert (count <= 4);
+      bounded_count: assert (count <= D);
       empty_matches_count: assert (empty == (count == 0));
-      full_matches_count: assert (full == (count == 4));
+      full_matches_count: assert (full == (count == D));
       if (!$past(active)) begin
         count_clears: assert (count == 0);
       end else begin
         count_step: assert (count == $past(count + take_push - take_pop));
         if ($past(full && push && !pop))
-          full_push_holds: assert (count == 4);
+          full_push_holds: assert (count == D);
         if ($past(empty && pop && !push))
           empty_pop_holds: assert (count == 0);
       end

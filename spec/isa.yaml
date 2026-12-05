@@ -1,18 +1,34 @@
 # ProtoCore ISA & Register Map Specification (Single Source of Truth)
-# Used to generate:
-#   - src/isa_defs.vh      (Verilog constants for RTL & formal proofs)
-#   - tools/protocore_isa.py (Python constants, assembler, disassembler, golden ISS)
-#   - docs/ISA.md          (Human-readable ISA reference)
+# Used to generate (python3 tools/gen_isa.py):
+#   - src/isa_defs.vh        (Verilog constants for RTL & formal proofs)
+#   - tools/isa_constants.py (Python constants for assembler, ISS, tests, host driver)
+#   - docs/ISA.md            (Human-readable ISA & register reference)
+# Cycle-level behaviour lives in spec/semantics.md.
 
 meta:
   name: ProtoCore
-  version: "1.0"
+  version: "2.0"
+  version_reg: 0x5044      # "PD": ProtoCore v2 (v1 was 0x5043 "PC")
   num_engines: 4
-  imem_depth: 32
+  imem_depth: 32           # words per engine bank (a paired engine sees 2 banks = 64 words)
+  imem_banks: 4            # one private 32 x 16 flip-flop bank per engine
   instr_width: 16
-  fifo_depth: 4
+  fifo_depth: 8
   data_width: 8
-  max_clock_hz: 50000000
+  sram_banks: 2            # RM_IHPSG13_1P_256x16_c2_bm_bist macros (sram0, sram1)
+  sram_words: 256          # 16-bit words per bank (512 bytes)
+  max_clock_hz: 40000000
+
+# CAPABILITY = {imem_depth/16 [15:12], num_engines [11:8], feature bits [7:0]}
+features:
+  BTU:       0  # Bitstream transform unit (CRC16/stuffing/NRZI/Manchester), v1
+  SRAM:      1  # Two hardened 256x16 SRAM banks behind the host mailbox
+  DMA:       2  # Two autonomous FIFO<->SRAM DMA channels (A, B)
+  CRC32:     3  # Byte-parallel CRC-32 stream unit
+  LA:        4  # RLE logic analyzer on SRAM bank 1
+  DPLL:      5  # Fractional clock divider + windowed both-edge DPLL
+  IMEM_PAIR: 6  # Banked IMEM with 64-word pair mode
+  BTU2:      7  # BTU v2: residue pin, USB stuffing, SE0, SYNC matcher, autopush/pull
 
 encoding:
   opcode_bits: [15, 13]
@@ -29,7 +45,7 @@ sideset:
 opcodes:
   JMP:
     code: 0
-    summary: "Conditional or unconditional jump to 6-bit PC target."
+    summary: "Conditional or unconditional jump to a 6-bit PC target (mod 32 unpaired, mod 64 paired)."
     fields:
       cond:  [10, 8]
       delay: [7, 6]
@@ -40,13 +56,13 @@ opcodes:
       X_DEC:    2  # Jump if X != 0, post-decrement X
       NOT_Y:    3  # Jump if Y == 0
       Y_DEC:    4  # Jump if Y != 0, post-decrement Y
-      PIN:      5  # Jump if jmp_pin == 1
-      NOT_OSRE: 6  # Jump if OSR has bits remaining (osr_cnt < 8)
+      PIN:      5  # Jump if jmp_pin == 1 (virtual pin 15 = BTU crc_ok, 14 = DPLL edge level)
+      X_NE_Y:   6  # Jump if X != Y (v2; replaces v1 NOT_OSRE)
       FLAG:     7  # Jump if timeout_flag or btu_flag is set (clears on branch)
 
   WAIT:
     code: 1
-    summary: "Stall until pin, IRQ, or edge condition is met (optional timeout via Y)."
+    summary: "Stall until pin, flag, or edge condition is met (optional timeout via Y)."
     fields:
       pol:     [7, 7]
       src:     [6, 5]
@@ -55,7 +71,7 @@ opcodes:
     sources:
       REL_PIN: 0  # Input pin (in_base + index) & 0xF equals pol
       ABS_PIN: 1  # Input pin index directly equals pol
-      IRQ:     2  # Shared irq_flags[index[1:0]] equals pol (auto-clears if pol=1 and index[3]=1)
+      IRQ:     2  # flags[index[2:0]] equals pol (0..3 IRQ flags, 4..7 event flags); auto-clears if pol=1 and index[3]=1
       EDGE:    3  # Rising (pol=1) or falling (pol=0) edge on input pin (in_base + index[2:0])
 
   IN:
@@ -64,7 +80,7 @@ opcodes:
     fields:
       src:   [7, 5]
       btu:   [4, 4]
-      count: [3, 0]  # 0 means 8 bits; 1..7 means 1..7 bits
+      count: [3, 0]  # 0 means 8 bits; 1..7 means 1..7 bits (btu=1: always 1 bit)
     sources:
       PINS:   0  # Sampled input pins starting at in_base
       X:      1  # Scratch register X
@@ -77,11 +93,11 @@ opcodes:
 
   OUT:
     code: 3
-    summary: "Shift 1..8 bits out of OSR to destination (optionally via BTU coder/CRC)."
+    summary: "Shift 1..8 bits out of OSR to destination (optionally via BTU coder/CRC with sub-ops)."
     fields:
       dst:   [7, 5]
       btu:   [4, 4]
-      count: [3, 0]  # 0 means 8 bits; 1..7 means 1..7 bits
+      count: [3, 0]  # btu=0: 0 means 8 bits. btu=1: sub-op (see btu_subops)
     destinations:
       PINS:     0  # Drive output pins starting at out_base
       PINDIRS:  1  # Drive output enables (1=out, 0=in) starting at out_base
@@ -91,6 +107,11 @@ opcodes:
       PC:       5  # Computed jump (PC <= low 6 bits)
       CRC_FEED: 6  # Feed bit directly to BTU CRC without changing pins
       DIFF:     7  # Drive complementary pair on out_base (bit) and out_base+1 (~bit)
+    btu_subops:
+      BIT:         1  # count 0/1 (and 5..7): one OSR data bit through CRC + stuffer + line coder (v1)
+      STUFF_FLUSH: 2  # Emit the pending stuffed bit if tx_run == stuff_len, else complete at once
+      CRC_BIT:     3  # Shift one bit out of the frozen CRC register (optionally inverted) via stuffer + coder
+      CRC_ALL:     4  # Shift the whole CRC out (crc_w_m1 + 1 bits + any stuffed bit left pending), one instruction
 
   FIFO:
     code: 4
@@ -134,16 +155,16 @@ opcodes:
 
   IRQ:
     code: 6
-    summary: "Set/clear/wait shared IRQ flags, reset BTU, or hard-resync clock divider."
+    summary: "Set/clear/wait shared IRQ/event flags, reset BTU, or hard-resync clock divider."
     fields:
       clear: [7, 7]
       wait:  [6, 6]
       mode:  [5, 4]
       index: [3, 0]
     modes:
-      FLAG:      0  # Set/clear/wait irq_flags[index[1:0]]
-      BTU_RST:   1  # Reset BTU CRC/NRZI/stuff counter
-      RESYNC:    2  # Reset engine clkdiv counter phase
+      FLAG:      0  # Set/clear/wait flags[index[2:0]] (0..3 IRQ flags, 4..7 event flags)
+      BTU_RST:   1  # Reset BTU CRC/NRZI/stuff counter; index[0]=1 (IRQ CRC_RST) reloads only the CRC
+      RESYNC:    2  # Reset engine clkdiv counter phase to 0
       STAMP:     3  # Capture TS_LO into ISR (index[0]=1 captures TS_HI)
 
   SET:
@@ -162,30 +183,127 @@ opcodes:
       SE0:       6  # Drive both out_base and out_base+1 to imm[1:0] (e.g. 00=USB SE0, 10=J, 01=K)
       DELAY_EXT: 7  # Stall for (imm + 1) * 4 engine cycles
 
+# Hardware event flags (flags[7:4] as seen by WAIT IRQ / IRQ with index[2] = 1).
+events:
+  DMA_A_DONE: 0  # DMA-A finished a transfer (or chunk)
+  DMA_B_DONE: 1  # DMA-B finished a transfer (or chunk)
+  LA_DONE:    2  # Logic analyzer captured its post-trigger words
+  CRC32_OK:   3  # RX DMA completed with the CRC-32 residue matching CRC32_RES
+
 registers:
   global:
     CTRL:         0x00  # [3:0] sm_run, [7:4] sm_restart, [11:8] sm_clkdiv_rst, [12] ts_rst
     STATUS:       0x01  # [3:0] tx_full, [7:4] tx_empty, [11:8] rx_full, [15:12] rx_empty
     IRQ_REG:      0x02  # R: {4'b0, btu_flags, timeout_flags, irq_flags}; W: clr/set
-    IMEM_ADDR:    0x03  # [5:0] auto-incrementing IMEM pointer
+    IMEM_ADDR:    0x03  # [6:0] {bank[1:0], word[4:0]} auto-incrementing IMEM pointer
     IMEM_DATA:    0x04  # R/W 16-bit instruction at IMEM_ADDR (write auto-increments)
     OD_MASK:      0x05  # [7:0] open-drain mask for uio[7:0], [15:8] output invert mask
     PIN_OWNER_LO: 0x06  # 2b/pin owner SM for uio[7:0]
     PIN_OWNER_HI: 0x07  # 2b/pin owner SM for uo_out[7:1]
     TS_CNT:       0x08  # RO 16-bit free-running cycle timestamp counter
-    VERSION:      0x09  # RO 16'h5043 ("PC")
-    CAPABILITY:   0x0A  # RO {4'(IMEM_DEPTH/16), 4'(NUM_ENGINES), 8'h01}
+    VERSION:      0x09  # RO 16'h5044 ("PD")
+    CAPABILITY:   0x0A  # RO {4'(IMEM_DEPTH/16), 4'(NUM_ENGINES), features[7:0]}
+    EVT_REG:      0x0B  # R: {12'b0, evt_flags}; W: [3:0] W1C, [7:4] W1S
+    SYS_CFG:      0x0C  # [0] sram_en, [1] pair01, [2] pair23, [3] imem_bcast (reset 4'b1000)
+  memory:
+    SRAM_ADDR:     0x50  # [8] bank, [7:0] word; write sets pointer and prefetches
+    SRAM_DATA:     0x51  # R: prefetched word (auto-increments, prefetches next); W: queue write, increment
+    SRAM_STATUS:   0x52  # [0] busy, [1] rd_underrun (W1C), [2] la_locked, [3] dropped (W1C)
+    DMA_A_CTRL:    0x54  # see bitfields.DMA_CTRL
+    DMA_A_BASE:    0x55  # [8:0] byte address in bank 0
+    DMA_A_LEN:     0x56  # [9:0] byte length, [12] cmt_en, [15:13] cmt_sel (commit / RX stop flag)
+    DMA_A_CUR:     0x57  # R: [9:0] count, [10] armed, [12] busy, [13] done, [14] ovf, [15] host_conflict; W1C [15:13]
+    DMA_B_CTRL:    0x58
+    DMA_B_BASE:    0x59
+    DMA_B_LEN:     0x5A
+    DMA_B_CUR:     0x5B
+    CRC32_CTRL:    0x5C  # [1:0] src (0 off, 1 DMA-A, 2 DMA-B), [2] reflect, [3] init_ones, [4] xorout_ones, [5] append_fcs; W [6] init
+    CRC32_POLY_LO: 0x5D
+    CRC32_POLY_HI: 0x5E
+    CRC32_RES_LO:  0x5F
+    CRC32_RES_HI:  0x60
+    CRC32_VAL_LO:  0x61  # RO live CRC register [15:0]
+    CRC32_VAL_HI:  0x62  # RO live CRC register [31:16]
+    LA_CTRL:       0x68  # see bitfields.LA_CTRL
+    LA_PRESC:      0x69  # 16-bit prescaler: one sample every PRESC + 1 clocks
+    LA_TRIG:       0x6A  # {mask[7:0], value[7:0]} pattern trigger
+    LA_POST:       0x6B  # [7:0] post-trigger words (0 = 256), [15:8] capture mask (reset 0xFF)
+    LA_STATUS:     0x6C  # RO [15] armed, [14] triggered, [13] done, [12] wrapped, [11] overflow, [7:0] wptr
 
   per_engine_base: 0x10
   per_engine_stride: 0x10
   per_engine:
-    CLKDIV:   0x00  # [11:0] divider (0/1=div1), [15] resync_en, [14] resync_rising, [13:12] resync_pin_off
-    EXECCTRL: 0x01  # [5:0] wrap_bot, [11:6] wrap_top, [13:12] tx_src, [14] out_shift_right, [15] in_shift_right
-    PINCTRL:  0x02  # [3:0] out_base, [7:4] in_base, [11:8] sideset_pin, [15:12] jmp_pin
-    TX_FIFO:  0x03  # W: push byte [7:0]; R: {5'b0, tx_cnt[2:0], 5'b0, rx_cnt[2:0]}
-    RX_FIFO:  0x04  # R: {7'b0, rx_valid, rx_byte[7:0]} (pops FIFO if non-empty)
-    PC_STATE: 0x05  # R: {2'b0, pc[5:0], x_reg[7:0]}
-    BTU_CFG:  0x06  # [1:0] line_mode, [4:2] stuff_len, [5] auto_stuff, [6] crc_en, [7] crc_lsb, [11:8] crc_w_m1, [12] nrzi_inv, [13] tap_internal
-    CRC_POLY: 0x07  # 16-bit programmable CRC polynomial
-    CRC_INIT: 0x08  # 16-bit programmable CRC seed (write also resets CRC state)
-    CRC_VAL:  0x09  # RO live 16-bit CRC register
+    CLKDIV:    0x00  # [11:0] divider (0/1=div1), [15] resync_en, [14] resync_rising, [13:12] resync_pin_off
+    EXECCTRL:  0x01  # [5:0] wrap_bot, [11:6] wrap_top, [13:12] tx_src, [14] out_shift_right, [15] in_shift_right
+    PINCTRL:   0x02  # [3:0] out_base, [7:4] in_base, [11:8] sideset_pin, [15:12] jmp_pin
+    TX_FIFO:   0x03  # W: push byte [7:0]; R: {4'b0, tx_cnt[3:0], 4'b0, rx_cnt[3:0]}
+    RX_FIFO:   0x04  # R: {7'b0, rx_valid, rx_byte[7:0]} (pops FIFO if non-empty)
+    PC_STATE:  0x05  # R: {2'b0, pc[5:0], x_reg[7:0]}
+    BTU_CFG:   0x06  # [1:0] line_mode, [4:2] stuff_len, [5] auto_stuff, [6] crc_en, [7] crc_lsb, [11:8] crc_w_m1, [12] nrzi_inv, [13] tap_internal
+    CRC_POLY:  0x07  # 16-bit programmable CRC polynomial
+    CRC_INIT:  0x08  # 16-bit programmable CRC seed (write also resets CRC state)
+    CRC_VAL:   0x09  # RO live 16-bit CRC register
+    CRC_RES:   0x0A  # 16-bit residue; virtual input pin 15 = crc_en & ((CRC ^ RES) & mask) == 0
+    SHIFTCTRL: 0x0B  # [0] autopush, [1] autopull, [4:2] push_thr (0=8), [7:5] pull_thr (0=8), [9:8] wrap_cond
+    CLKFRAC:   0x0C  # [7:0] fractional divider increment, [15:8] rs_phase loaded on accepted resync edge
+    BTU_CFG2:  0x0D  # [0] ones_only, [1] rx_pair, [2] crc_tx_inv, [3] both_edge, [6:4] dpll_win, [7] sync_en, [11:8] flag_mask (reset 0x100)
+    SYNC_CFG:  0x0E  # {mask[7:0], pattern[7:0]} matched against the last 8 received BTU bits (LSB-first)
+
+# Register bit fields: name: [msb, lsb] (or [bit, bit]). Reset values in parentheses are 0 unless noted.
+bitfields:
+  SYS_CFG:
+    SRAM_EN:    [0, 0]
+    PAIR01:     [1, 1]
+    PAIR23:     [2, 2]
+    IMEM_BCAST: [3, 3]   # reset 1
+  DMA_CTRL:
+    SM:       [1, 0]     # engine whose FIFO the channel serves
+    TX:       [2, 2]     # 0 = RX (engine RX FIFO -> SRAM), 1 = TX (SRAM -> engine TX FIFO)
+    CHUNK:    [3, 3]     # TX only: USB chunk/commit mode (8-byte chunks from the committed pointer)
+    TRIG_EN:  [4, 4]     # 1 = GO arms; fires when flags[TRIG_SEL] is set (auto-clears it)
+    TRIG_SEL: [7, 5]
+    DONE_EN:  [8, 8]     # 1 = also set flags[DONE_SEL] on completion
+    DONE_SEL: [11, 9]
+    GO:       [13, 13]   # W1 pulse: start (or arm)
+    COMMIT:   [14, 14]   # W1 pulse: chunk mode commit
+    ABORT:    [15, 15]   # W1 pulse: stop and disarm
+  DMA_LEN:
+    LEN:      [9, 0]
+    CMT_EN:   [12, 12]   # TX chunk: commit on flag; RX: stop (end of frame) on flag
+    CMT_SEL:  [15, 13]
+  DMA_CUR:
+    COUNT:    [9, 0]
+    ARMED:    [10, 10]
+    BUSY:     [12, 12]
+    DONE:     [13, 13]   # W1C
+    OVF:      [14, 14]   # W1C
+    CONFLICT: [15, 15]   # W1C
+  CRC32_CTRL:
+    SRC:         [1, 0]
+    REFLECT:     [2, 2]  # reset 1
+    INIT_ONES:   [3, 3]  # reset 1
+    XOROUT_ONES: [4, 4]  # reset 1
+    APPEND_FCS:  [5, 5]
+    INIT:        [6, 6]  # W1 pulse
+  LA_CTRL:
+    ARM:       [0, 0]    # W1 arm; R armed
+    SRC_SEL:   [1, 1]    # 0 = uio_eff[7:0], 1 = {irq_flags[3:0], uio_eff[3:0]}
+    TICK_SRC:  [2, 2]    # 0 = prescaler, 1 = engine tick of TICK_SM
+    TICK_SM:   [4, 3]
+    TRIG_MODE: [6, 5]    # 0 immediate, 1 pattern, 2 flag, 3 pattern or flag
+    TRIG_FLAG: [9, 7]
+    STOP:      [15, 15]  # W1 pulse: disarm
+  SHIFTCTRL:
+    AUTOPUSH:  [0, 0]
+    AUTOPULL:  [1, 1]
+    PUSH_THR:  [4, 2]
+    PULL_THR:  [7, 5]
+    WRAP_COND: [9, 8]    # 0 always wrap, 1 exit when btu_flag, 2 exit when OSR and TX source empty
+  BTU_CFG2:
+    ONES_ONLY:  [0, 0]
+    RX_PAIR:    [1, 1]
+    CRC_TX_INV: [2, 2]
+    BOTH_EDGE:  [3, 3]
+    DPLL_WIN:   [6, 4]   # != 0: windowed DPLL; virtual input pin 14 = level after the last accepted edge
+    SYNC_EN:    [7, 7]
+    FLAG_MASK:  [11, 8]  # [0] stuff/code error, [1] SE0/EOP, [2] sync match, [3] carrier loss; reset 4'b0001

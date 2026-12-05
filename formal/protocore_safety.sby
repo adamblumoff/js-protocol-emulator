@@ -10,22 +10,25 @@ cover: mode cover
 bmc: depth 20
 prove: depth 3
 cover: depth 20
-timeout 28
+bmc: timeout 28
+prove: timeout 28
+cover: timeout 60
 
 [engines]
 smtbmc yices
 
 [script]
-read_verilog -formal -I. host_spi.v bitstream_unit.v proto_engine.v protocore_top.v
+read_verilog -formal -I. host_spi.v bitstream_unit.v proto_engine.v sram_port.v crc32_unit.v dma_engine.v logic_analyzer.v mem_subsys.v protocore_top.v
+hierarchy -top protocore_top
 proc
-# A physical SPI frame takes more than 20 clocks. Overapproximate its decoded
-# bus so every host write, including writes while engines run, is possible.
-cutpoint protocore_top/w:reg_addr protocore_top/w:reg_wdata protocore_top/w:reg_wr_en protocore_top/w:reg_rd_en
-# Quantify the engine outputs independently in the safety tasks. This leaves
-# the real configuration registers, ownership mux and pad flops in the proof.
-safety: cutpoint protocore_top/w:sm_out_all protocore_top/w:sm_oe_all
-cover: expose protocore_top/w:reg_addr protocore_top/w:reg_wdata protocore_top/w:reg_wr_en protocore_top/w:reg_rd_en
-expose protocore_top/w:od_reg protocore_top/w:owner_lo protocore_top/w:sm_run
+# The SPI frame is slower than these tasks. Quantify its decoded host bus.
+cutpoint protocore_top/w:reg_addr protocore_top/w:reg_wdata protocore_top/w:reg_wr_en protocore_top/w:reg_rd_en protocore_top/w:reg_rd_fx
+# Leave the real bank arrays, fetch muxes and pad flops in the proof. The
+# cover runs without engine cutpoints to witness execution of actual IMEM.
+safety: cutpoint protocore_top/w:sm_out_all protocore_top/w:sm_oe_all protocore_top/w:pc_all
+expose protocore_top/w:od_reg protocore_top/w:owner_lo protocore_top/w:sm_run protocore_top/w:sys_cfg protocore_top/w:reg_addr protocore_top/w:reg_wdata protocore_top/w:reg_wr_en protocore_top/w:reg_rd_en protocore_top/w:reg_rd_fx
+expose protocore_top/w:run_eff protocore_top/w:imem_addr protocore_top/w:imem_host_rd protocore_top/w:bank_busy protocore_top/w:bank_q_all protocore_top/w:pc_all protocore_top/w:sm_oe_all
+expose protocore_top/w:g_eng*.we_k protocore_top/w:g_eng*.raddr_k protocore_top/w:g_eng*.instr_k
 safety: read_verilog -formal -sv -I. protocore_safety_formal.sv
 cover: read_verilog -formal -sv -I. -D COVER_PROGRAM protocore_safety_formal.sv
 prep -top protocore_safety_formal
@@ -36,5 +39,10 @@ check -assert
 ../src/host_spi.v
 ../src/bitstream_unit.v
 ../src/proto_engine.v
+../src/sram_port.v
+../src/crc32_unit.v
+../src/dma_engine.v
+../src/logic_analyzer.v
+../src/mem_subsys.v
 ../src/protocore_top.v
 protocore_safety_formal.sv

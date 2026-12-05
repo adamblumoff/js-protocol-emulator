@@ -12,7 +12,7 @@ if (( ${#configs[@]} == 0 )); then
 fi
 
 failed=0
-printf '%-22s %-7s %-8s %8s %8s %6s\n' SUITE TASK STATUS SOLVER WALL COVERS
+printf '%-22s %-14s %-8s %8s %8s %6s\n' SUITE TASK STATUS SOLVER WALL COVERS
 for config in "${configs[@]}"; do
     suite=${config%.sby}
     tasks=$(sby --dumptasks "$config")
@@ -30,9 +30,10 @@ for config in "${configs[@]}"; do
             failed=1
         fi
         wall=$(awk '/Elapsed clock time/ {print $(NF-1)}' "$log")
-        solver=$(awk '/engine_[0-9]+(\.(basecase|induction))?:.*Status:/ {print $(NF-2)}'             "$log" | sort | tail -1)
+        solver=$(awk '/engine_[0-9]+(\.(basecase|induction))?:.*Status:/ {print $(NF-2)}' \
+            "$log" | sort | tail -1)
         covers=$(awk '/engine_[0-9]+:.*Reached cover statement/ {hits++} END {print hits+0}' "$log")
-        printf '%-22s %-7s %-8s %8s %8s %6s\n' "$suite" "$task" "$status" "${solver:--}" "${wall:--}" "$covers"
+        printf '%-22s %-14s %-8s %8s %8s %6s\n' "$suite" "$task" "$status" "${solver:--}" "${wall:--}" "$covers"
         awk '/engine_[0-9]+:.*Reached cover statement/ {
             for (i=1; i<=NF; ++i) {
                 if ($i == "step") {

@@ -42,18 +42,70 @@ class ProtoCoreDriver:
     def write_reg(self, addr, value):
         self._frame(addr, value)
 
-    def upload(self, words, origin=0, verify=True):
+    def _xfer(self, tx):
+        """One CS-low frame of arbitrary length; returns the MISO bytes."""
+        rx = bytearray(len(tx))
+        self.cs.value(0)
+        try:
+            self.spi.write_readinto(tx, rx)
+        finally:
+            self.cs.value(1)
+        return rx
+
+    def write_burst(self, addr, values):
+        """Burst write: one frame, every 16 further bits write the same register."""
+        frame = bytearray(1 + 2 * len(values))
+        frame[0] = addr | 128
+        for n, v in enumerate(values):
+            if not 0 <= v <= 65535:
+                raise ValueError("invalid register value")
+            frame[1 + 2 * n], frame[2 + 2 * n] = v >> 8, v & 255
+        self._xfer(frame)
+
+    def read_burst(self, addr, count):
+        """Burst read of `count` words from one register in a single frame. Each
+        word's side effect (RX_FIFO pop, SRAM_DATA increment) happens exactly once."""
+        rx = self._xfer(bytearray([addr]) + bytearray(2 * count))
+        return [rx[1 + 2 * n] << 8 | rx[2 + 2 * n] for n in range(count)]
+
+    # ------------------------------------------------------------------ global config
+    def sys_cfg(self, sram_en=None, pair01=None, pair23=None, imem_bcast=None):
+        """Read-modify-write SYS_CFG; returns the new value."""
+        addr = isa.GLOBAL_REGS["SYS_CFG"]
+        value = self.read_reg(addr)
+        for bit, flag in ((0, sram_en), (1, pair01), (2, pair23), (3, imem_bcast)):
+            if flag is not None:
+                value = (value | 1 << bit) if flag else (value & ~(1 << bit))
+        self.write_reg(addr, value)
+        return value
+
+    def upload(self, words, origin=0, verify=True, bank=None):
+        """Load IMEM. bank=None broadcasts words origin..31 to all four banks
+        (v1 behaviour, imem_bcast = 1). bank=k writes bank k only, starting at
+        word `origin` (0..63): a 64-word pair-mode program for engine 0 (2)
+        uses bank=0 (2) and runs on into bank 1 (3). Verification reads back
+        while the banks are idle (a running bank reads 0)."""
         words = list(words)
-        if not 0 <= origin < isa.IMEM_DEPTH or len(words) > isa.IMEM_DEPTH - origin:
-            raise ValueError("program exceeds IMEM")
         if any(not 0 <= w <= 65535 for w in words):
             raise ValueError("invalid instruction word")
+        if bank is None:
+            if not 0 <= origin < isa.IMEM_DEPTH or len(words) > isa.IMEM_DEPTH - origin:
+                raise ValueError("program exceeds IMEM")
+            self.sys_cfg(imem_bcast=True)
+            start = origin
+        else:
+            if not 0 <= bank < isa.IMEM_BANKS or not 0 <= origin < 2 * isa.IMEM_DEPTH:
+                raise ValueError("invalid bank or origin")
+            start = bank * isa.IMEM_DEPTH + origin
+            if start + len(words) > isa.IMEM_BANKS * isa.IMEM_DEPTH:
+                raise ValueError("program exceeds IMEM")
+            self.sys_cfg(imem_bcast=False)
         addr, data = isa.GLOBAL_REGS["IMEM_ADDR"], isa.GLOBAL_REGS["IMEM_DATA"]
-        self.write_reg(addr, origin)
-        for w in words:
-            self.write_reg(data, w)
+        self.write_reg(addr, start)
+        self.write_burst(data, words)
         if verify:
-            for pc, expected in enumerate(words, origin):
+            for n, expected in enumerate(words):
+                pc = start + n
                 self.write_reg(addr, pc)
                 actual = self.read_reg(data)
                 if actual != expected:
@@ -67,8 +119,11 @@ class ProtoCoreDriver:
 
     def configure(self, sm, wrap_bot, wrap_top, clkdiv=1, in_base=0, out_base=0,
                   sideset_pin=0, jmp_pin=0, tx_src=0, in_right=False, out_right=False,
-                  btu_cfg=0, crc_poly=0, crc_init=0):
-        if not 0 <= wrap_bot <= wrap_top < isa.IMEM_DEPTH or not 0 <= tx_src <= 3:
+                  btu_cfg=0, crc_poly=0, crc_init=0, shiftctrl=None, clkfrac=None,
+                  btu_cfg2=None, sync_cfg=None, crc_res=None):
+        """Write an engine's configuration. The v2 registers (SHIFTCTRL, CLKFRAC,
+        BTU_CFG2, SYNC_CFG, CRC_RES) are only written when given."""
+        if not 0 <= wrap_bot <= wrap_top < 2 * isa.IMEM_DEPTH or not 0 <= tx_src <= 3:
             raise ValueError("invalid wrap range or linked FIFO")
         if any(not 0 <= p <= 15 for p in (in_base, out_base, sideset_pin, jmp_pin)):
             raise ValueError("invalid virtual pin")
@@ -81,6 +136,18 @@ class ProtoCoreDriver:
         self.write_reg(self._reg(sm, "BTU_CFG"), btu_cfg)
         self.write_reg(self._reg(sm, "CRC_POLY"), crc_poly)
         self.write_reg(self._reg(sm, "CRC_INIT"), crc_init)
+        for name, value in (("SHIFTCTRL", shiftctrl), ("CLKFRAC", clkfrac),
+                            ("BTU_CFG2", btu_cfg2), ("SYNC_CFG", sync_cfg), ("CRC_RES", crc_res)):
+            if value is not None:
+                self.write_reg(self._reg(sm, name), value)
+
+    @staticmethod
+    def shiftctrl(autopush=False, autopull=False, push_thr=8, pull_thr=8, wrap_cond=0):
+        """Encode SHIFTCTRL (thresholds 1..8)."""
+        if not (1 <= push_thr <= 8 and 1 <= pull_thr <= 8 and 0 <= wrap_cond <= 3):
+            raise ValueError("invalid SHIFTCTRL field")
+        return (int(bool(autopush)) | int(bool(autopull)) << 1 | (push_thr & 7) << 2 |
+                (pull_thr & 7) << 5 | wrap_cond << 8)
 
     def enable(self, sm, run=True, restart=False):
         self._reg(sm, "CLKDIV")
@@ -103,6 +170,154 @@ class ProtoCoreDriver:
         """Nonblocking pop. Return None when the RX FIFO is empty."""
         value = self.read_reg(self._reg(sm, "RX_FIFO"))
         return (value & 255) if value & 256 else None
+
+    # ------------------------------------------------------------------ SRAM mailbox
+    def sram_write(self, bank, word, values):
+        """Burst-write 16-bit words to SRAM bank 0/1 starting at `word`."""
+        if bank not in (0, 1) or not 0 <= word < isa.SRAM_WORDS:
+            raise ValueError("invalid SRAM address")
+        self.write_reg(isa.GLOBAL_REGS["SRAM_ADDR"], bank << 8 | word)
+        self.write_burst(isa.GLOBAL_REGS["SRAM_DATA"], list(values))
+
+    def sram_read(self, bank, word, count):
+        """Burst-read `count` words in one SPI frame. The frame also captures
+        the word after the last one (read-ahead), so that word should hold a
+        defined value."""
+        if bank not in (0, 1) or not 0 <= word < isa.SRAM_WORDS:
+            raise ValueError("invalid SRAM address")
+        self.write_reg(isa.GLOBAL_REGS["SRAM_ADDR"], bank << 8 | word)
+        return self.read_burst(isa.GLOBAL_REGS["SRAM_DATA"], count)
+
+    def sram_status(self):
+        v = self.read_reg(isa.GLOBAL_REGS["SRAM_STATUS"])
+        return {"busy": v & 1, "underrun": v >> 1 & 1, "la_locked": v >> 2 & 1,
+                "dropped": v >> 3 & 1}
+
+    # ------------------------------------------------------------------ DMA
+    @staticmethod
+    def _dma(ch, name):
+        if ch not in ("A", "B"):
+            raise ValueError("DMA channel is 'A' or 'B'")
+        return isa.GLOBAL_REGS["DMA_%s_%s" % (ch, name)]
+
+    def dma_setup(self, ch, sm, tx, base, length, chunk=False, trig_flag=None,
+                  done_flag=None, commit_flag=None, go=True):
+        """Configure DMA channel 'A'/'B' between engine `sm`'s FIFO and bank 0
+        bytes base..base+length-1. trig_flag: start when flags[n] is set (auto-
+        cleared). done_flag: also set flags[n] on completion. commit_flag: RX
+        stop / TX chunk commit flag (LEN.CMT_EN)."""
+        if not 0 <= sm < isa.NUM_ENGINES or not 0 <= base < 512 or not 0 <= length < 1024:
+            raise ValueError("invalid DMA parameters")
+        f = isa.field
+        ctrl = f("DMA_CTRL", "SM", sm) | f("DMA_CTRL", "TX", int(bool(tx))) | \
+            f("DMA_CTRL", "CHUNK", int(bool(chunk)))
+        if trig_flag is not None:
+            ctrl |= f("DMA_CTRL", "TRIG_EN", 1) | f("DMA_CTRL", "TRIG_SEL", trig_flag)
+        if done_flag is not None:
+            ctrl |= f("DMA_CTRL", "DONE_EN", 1) | f("DMA_CTRL", "DONE_SEL", done_flag)
+        ln = f("DMA_LEN", "LEN", length)
+        if commit_flag is not None:
+            ln |= f("DMA_LEN", "CMT_EN", 1) | f("DMA_LEN", "CMT_SEL", commit_flag)
+        self.write_reg(self._dma(ch, "CTRL"), ctrl | f("DMA_CTRL", "ABORT", 1))
+        self.write_reg(self._dma(ch, "CUR"), 0xE000)
+        self.write_reg(self._dma(ch, "BASE"), base)
+        self.write_reg(self._dma(ch, "LEN"), ln)
+        if go:
+            self.write_reg(self._dma(ch, "CTRL"), ctrl | f("DMA_CTRL", "GO", 1))
+        return ctrl
+
+    def dma_go(self, ch, ctrl):
+        self.write_reg(self._dma(ch, "CTRL"), ctrl | isa.field("DMA_CTRL", "GO", 1))
+
+    def dma_commit(self, ch, ctrl):
+        self.write_reg(self._dma(ch, "CTRL"), ctrl | isa.field("DMA_CTRL", "COMMIT", 1))
+
+    def dma_abort(self, ch):
+        self.write_reg(self._dma(ch, "CTRL"), isa.field("DMA_CTRL", "ABORT", 1))
+
+    def dma_status(self, ch):
+        v = self.read_reg(self._dma(ch, "CUR"))
+        return {"count": v & 0x3FF, "armed": v >> 10 & 1, "busy": v >> 12 & 1,
+                "done": v >> 13 & 1, "ovf": v >> 14 & 1, "conflict": v >> 15 & 1}
+
+    def dma_wait(self, ch, polls=1000):
+        for _ in range(polls):
+            st = self.dma_status(ch)
+            if st["done"]:
+                return st
+        raise OSError("DMA %s did not finish" % ch)
+
+    # ------------------------------------------------------------------ CRC-32
+    def crc32_config(self, src=0, reflect=True, init_ones=True, xorout_ones=True,
+                     append_fcs=False, poly=None, residue=None, init=True):
+        """Attach the CRC-32 unit to DMA 'A'/'B' (src 0 = detached). Defaults are
+        IEEE 802.3 (reflected 0xEDB88320, residue 0xDEBB20E3)."""
+        src = {0: 0, None: 0, "A": 1, "B": 2}[src]
+        g = isa.GLOBAL_REGS
+        if poly is not None:
+            self.write_reg(g["CRC32_POLY_LO"], poly & 0xFFFF)
+            self.write_reg(g["CRC32_POLY_HI"], poly >> 16)
+        if residue is not None:
+            self.write_reg(g["CRC32_RES_LO"], residue & 0xFFFF)
+            self.write_reg(g["CRC32_RES_HI"], residue >> 16)
+        ctrl = (src | int(bool(reflect)) << 2 | int(bool(init_ones)) << 3 |
+                int(bool(xorout_ones)) << 4 | int(bool(append_fcs)) << 5)
+        self.write_reg(g["CRC32_CTRL"], ctrl | int(bool(init)) << 6)
+        return ctrl
+
+    def crc32_value(self):
+        g = isa.GLOBAL_REGS
+        return self.read_reg(g["CRC32_VAL_HI"]) << 16 | self.read_reg(g["CRC32_VAL_LO"])
+
+    # ------------------------------------------------------------------ logic analyzer
+    def la_arm(self, presc=0, src_sel=0, tick_sm=None, trig_mode=0, trig_flag=0,
+               trig_mask=0, trig_value=0, post=0, cap_mask=0xFF):
+        """Arm the RLE logic analyzer on bank 1. tick_sm=None samples every
+        presc+1 clocks, else on engine tick_sm's tick. post = words written after
+        the trigger (0 = 256). trig_mode 0 immediate, 1 pattern, 2 flag, 3 either."""
+        g = isa.GLOBAL_REGS
+        self.write_reg(g["LA_CTRL"], isa.field("LA_CTRL", "STOP", 1))
+        self.write_reg(g["LA_PRESC"], presc)
+        self.write_reg(g["LA_TRIG"], trig_mask << 8 | trig_value)
+        self.write_reg(g["LA_POST"], cap_mask << 8 | (post & 0xFF))
+        ctrl = (1 | src_sel << 1 | int(tick_sm is not None) << 2 | (tick_sm or 0) << 3 |
+                trig_mode << 5 | trig_flag << 7)
+        self.write_reg(g["LA_CTRL"], ctrl)
+
+    def la_stop(self):
+        self.write_reg(isa.GLOBAL_REGS["LA_CTRL"], isa.field("LA_CTRL", "STOP", 1))
+
+    def la_status(self):
+        v = self.read_reg(isa.GLOBAL_REGS["LA_STATUS"])
+        return {"armed": v >> 15 & 1, "triggered": v >> 14 & 1, "done": v >> 13 & 1,
+                "wrapped": v >> 12 & 1, "overflow": v >> 11 & 1, "wptr": v & 0xFF}
+
+    def la_read(self):
+        """Return the captured words oldest first (the whole ring once it wrapped)."""
+        st = self.la_status()
+        if st["armed"]:
+            raise OSError("logic analyzer still armed")
+        if st["wrapped"]:
+            ring = self.sram_read(1, 0, isa.SRAM_WORDS)
+            return ring[st["wptr"]:] + ring[:st["wptr"]]
+        return self.sram_read(1, 0, st["wptr"]) if st["wptr"] else []
+
+    @staticmethod
+    def rle_decode(words):
+        """Decode LA words into [(value, ticks since the previous value)]. EXT
+        words before the first VAL word (from a wrapped ring) are dropped."""
+        out, ext, seen = [], 0, False
+        for w in words:
+            if w & 0x8000:
+                ext += (w & 0x7FFF) << 7
+            else:
+                if seen:
+                    out.append(((w >> 7) & 0xFF, ext + (w & 0x7F)))
+                else:
+                    out.append(((w >> 7) & 0xFF, None))
+                    seen = True
+                ext = 0
+        return out
 
     def usb_packet_words(self, labels, pid, payload, token=False):
         """Prepare a LS token or data packet with usb_ls_tx loaded at address 0.
@@ -235,3 +450,586 @@ def ethernet_words(frame):
         words.append(sum(b << (4 + n) for n, b in enumerate(group[:-1])) | address)
     words.append(0)
     return words
+
+
+# ====================================================================== low-speed USB device
+# Host side of firmware/usb_ls_device.pasm. The chip's SIE handles everything with a
+# USB timing requirement on its own: line RX/TX, NRZI, stuffing, CRC5 (as an exact match
+# of the expected token bytes) and CRC16, PID and address match, ACK/NAK/DATA within the
+# 2..6.5 bit-time turnaround, and replay of an unacknowledged 8-byte chunk. The host parses
+# SETUP requests from the SRAM ring, arms descriptor chunks (NAK covers its latency),
+# and switches the address after it sees the status-stage ACK.
+USB_PID = {"OUT": 0xE1, "IN": 0x69, "SETUP": 0x2D, "DATA0": 0xC3, "DATA1": 0x4B,
+           "ACK": 0xD2, "NAK": 0x5A}
+USB_PROTO, USB_LINK = 0, 2          # paired engines: SM0+SM1 protocol, SM2+SM3 link
+USB_RING_BASE, USB_RING_MSG = 256, 10  # SETUP ring in bank 0: [8 request bytes, CRC16]
+USB_RING_LEN = 25 * USB_RING_MSG
+USB_FLAG_TRIG, USB_FLAG_CMT = 5, 7   # event flags 1 and 3 (EVT_REG)
+USB_RESIDUE = (0x01, 0xB0)          # reflected CRC16 register after data + CRC: 0xB001
+
+
+def usb_bits(data):
+    return [b >> n & 1 for b in data for n in range(8)]
+
+
+def usb_crc5(bits):
+    """Transmitted CRC5 bits (complemented, LSB first) of a token payload."""
+    reg = 0x1F
+    for bit in bits:
+        fb = (reg >> 4 & 1) ^ bit
+        reg = (reg << 1 & 0x1F) ^ (0x05 if fb else 0)
+    return [1 ^ (reg >> (4 - n) & 1) for n in range(5)]
+
+
+def usb_crc16(data):
+    """Transmitted CRC16 of a data payload as a 16-bit value (low byte sent first)."""
+    reg = 0xFFFF
+    for bit in usb_bits(data):
+        fb = (reg & 1) ^ bit
+        reg = (reg >> 1) ^ (0xA001 if fb else 0)
+    return reg ^ 0xFFFF
+
+
+def usb_token_bytes(address, endpoint=0):
+    """The two bytes after a token PID: address + endpoint + CRC5, LSB first."""
+    bits = [address >> n & 1 for n in range(7)] + [endpoint >> n & 1 for n in range(4)]
+    bits += usb_crc5(bits)
+    return sum(b << n for n, b in enumerate(bits[:8])), sum(b << n for n, b in enumerate(bits[8:]))
+
+
+def usb_address_regs(address):
+    """(CRC_INIT, CRC_RES) of the protocol engine for `address`, EP0. CRC_INIT holds the
+    expected token bytes; CRC_RES is that value after the CRC16 residue bytes are fed
+    through the engine's poly-1 (XOR) CRC."""
+    lo, hi = usb_token_bytes(address)
+    init = hi << 8 | lo
+    reg = init
+    for bit in usb_bits(USB_RESIDUE):
+        fb = (reg >> 15 & 1) ^ bit
+        reg = (reg << 1 & 0xFFFF) ^ (1 if fb else 0)
+    return init, reg
+
+
+def usb_start_plan(programs, address=0, rs_phase=6):
+    """Register plan that loads and starts the SIE. programs = {"proto": prog, "link":
+    prog} from tools.asm.assemble_programs. Steps are ("w", addr, value) and
+    ("burst", addr, [values])."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    proto, link = programs["proto"], programs["link"]
+
+    def r(sm, name):
+        return isa.sm_reg(sm, isa.SM_REGS[name])
+
+    def image(p):
+        words = [0] * 64
+        for pc, w in enumerate(p.words, p.origin):
+            words[pc] = w
+        return words
+
+    def execctrl(bot, top, tx_src=0, out_right=False, in_right=False):
+        return bot | top << 6 | tx_src << 12 | int(out_right) << 14 | int(in_right) << 15
+
+    init, res = usb_address_regs(address)
+    link_cfg = (1 | 6 << 2 | 32 | 64 | 128 | 15 << 8 | 1 << 13)   # NRZI, stuff 6, CRC16, tap
+    plan = [
+        ("w", g["CTRL"], 0),
+        ("w", g["SYS_CFG"], f("SYS_CFG", "SRAM_EN", 1) | f("SYS_CFG", "PAIR01", 1) |
+         f("SYS_CFG", "PAIR23", 1)),
+        ("w", g["IMEM_ADDR"], 0),
+        ("burst", g["IMEM_DATA"], image(proto) + image(link)),
+        ("w", g["PIN_OWNER_LO"], USB_LINK | USB_LINK << 2),        # uio0 = D-, uio1 = D+
+        ("w", g["OD_MASK"], 0),
+        # link: DPLL at 26.667 clocks/bit, 3 ticks per bit, resync on both D- edges
+        ("w", r(USB_LINK, "CLKDIV"), 8 | 1 << 15),
+        ("w", r(USB_LINK, "CLKFRAC"), 228 | rs_phase << 8),
+        ("w", r(USB_LINK, "EXECCTRL"), execctrl(link.labels["wait0"], 63, 0, True, True)),
+        ("w", r(USB_LINK, "PINCTRL"), 14 << 12),                  # JMP PIN = uo_out[7] toggle
+        ("w", r(USB_LINK, "BTU_CFG"), link_cfg),
+        ("w", r(USB_LINK, "CRC_POLY"), 0xA001),
+        ("w", r(USB_LINK, "CRC_INIT"), 0xFFFF),
+        ("w", r(USB_LINK, "CRC_RES"), 0xB001),
+        ("w", r(USB_LINK, "BTU_CFG2"), 0x200 | 8 | 4 | 2 | 1),    # SE0 flag, both edges,
+        ("w", r(USB_LINK, "SHIFTCTRL"), 0x003),                   # crc inv, rx_pair, USB
+        # proto
+        ("w", r(USB_PROTO, "CLKDIV"), 1),
+        ("w", r(USB_PROTO, "EXECCTRL"), execctrl(proto.labels["top"], 63, 2, True, False)),
+        ("w", r(USB_PROTO, "PINCTRL"), 8 | 8 << 4 | 14 << 8 | 15 << 12),
+        ("w", r(USB_PROTO, "BTU_CFG"), 64 | 15 << 8 | 1 << 13),    # MSB-first 16-bit, tap
+        ("w", r(USB_PROTO, "CRC_POLY"), 1),
+        ("w", r(USB_PROTO, "CRC_INIT"), init),
+        ("w", r(USB_PROTO, "CRC_RES"), res),
+        ("w", r(USB_PROTO, "BTU_CFG2"), 0),
+        ("w", r(USB_PROTO, "SHIFTCTRL"), 0x003),
+        ("w", g["IRQ_REG"], 0x0FFF),
+        ("w", g["EVT_REG"], 0x000F),
+        ("w", g["CTRL"], 0x55),                                   # restart + run SM0, SM2
+        # loops only after the restart (restart enters at wrap_bot)
+        ("w", r(USB_LINK, "EXECCTRL"), execctrl(link.labels["pay"], link.labels["pay"], 0,
+                                                True, True)),
+        ("w", r(USB_LINK, "SHIFTCTRL"), 0x203),
+        ("w", r(USB_PROTO, "EXECCTRL"), execctrl(proto.labels["dr"], proto.labels["dr"], 2,
+                                                 True, False)),
+        ("w", r(USB_PROTO, "SHIFTCTRL"), 0x203),
+        ("w", r(USB_LINK, "TX_FIFO"), 0),                         # fills the link OSR
+    ]
+    plan += usb_ring_plan()
+    return plan
+
+
+def usb_ring_plan():
+    """(Re)arm DMA-B: protocol engine RX FIFO -> SETUP ring in bank 0."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    return [("w", g["DMA_B_CTRL"], f("DMA_CTRL", "ABORT", 1)),
+            ("w", g["DMA_B_CUR"], 0xE000),
+            ("w", g["DMA_B_BASE"], USB_RING_BASE),
+            ("w", g["DMA_B_LEN"], USB_RING_LEN),
+            ("w", g["DMA_B_CTRL"], f("DMA_CTRL", "SM", USB_PROTO) | f("DMA_CTRL", "GO", 1))]
+
+
+def usb_in_plan(base, length, status=False):
+    """Arm DMA-A for an IN data stage: `length` bytes at bank-0 byte `base`, sent as
+    8-byte chunks on each IN, committed when the host ACKs. status=True arms the
+    zero-length status stage of a control-write transfer with the commit flag left for
+    the host to see (cmt_en = 0)."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    ctrl = (f("DMA_CTRL", "SM", USB_LINK) | f("DMA_CTRL", "TX", 1) | f("DMA_CTRL", "CHUNK", 1) |
+            f("DMA_CTRL", "TRIG_EN", 1) | f("DMA_CTRL", "TRIG_SEL", USB_FLAG_TRIG))
+    ln = f("DMA_LEN", "LEN", length)
+    if not status:
+        ln |= f("DMA_LEN", "CMT_EN", 1) | f("DMA_LEN", "CMT_SEL", USB_FLAG_CMT)
+    return [("w", g["DMA_A_CTRL"], ctrl | f("DMA_CTRL", "ABORT", 1)),
+            ("w", g["EVT_REG"], 0b1011),          # stale A_DONE, TRIG, CMT
+            ("w", g["DMA_A_CUR"], 0xE000),
+            ("w", g["DMA_A_BASE"], base),
+            ("w", g["DMA_A_LEN"], ln),
+            ("w", g["DMA_A_CTRL"], ctrl | f("DMA_CTRL", "GO", 1))]
+
+
+def usb_address_plan(address):
+    """Switch the device address (after the SET_ADDRESS status ACK, or on bus reset)."""
+    init, res = usb_address_regs(address)
+    return [("w", isa.sm_reg(USB_PROTO, isa.SM_REGS["CRC_INIT"]), init),
+            ("w", isa.sm_reg(USB_PROTO, isa.SM_REGS["CRC_RES"]), res)]
+
+
+USB_RESET_CLOCKS = 100                # SE0 longer than 2.5 us at 40 MHz is a bus reset
+USB_RESET_POST = 3
+
+
+def usb_reset_watch_plan():
+    """Arm the RLE logic analyzer (bank 1) to time the next SE0 on D-/D+ (uio[1:0])."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    return [("w", g["LA_CTRL"], f("LA_CTRL", "STOP", 1)),
+            ("w", g["EVT_REG"], 0b0100),                       # LA_DONE
+            ("w", g["LA_PRESC"], 0),
+            ("w", g["LA_TRIG"], 0x03 << 8 | 0x00),             # trigger: SE0
+            ("w", g["LA_POST"], 0x03 << 8 | USB_RESET_POST),
+            ("w", g["LA_CTRL"], f("LA_CTRL", "ARM", 1) | f("LA_CTRL", "TRIG_MODE", 1))]
+
+
+def usb_se0_clocks(words):
+    """Words written from the trigger on (oldest first) -> clocks the SE0 lasted. An EXT
+    word may come first (the idle J before it was long). If an EXT word follows the SE0's
+    own word, only a lower bound (128 per EXT) is known, which already exceeds 2.5 us.
+    None if the capture holds no SE0 word followed by another word."""
+    for n, w in enumerate(words):
+        if not w >> 15 and not w >> 7 & 3:
+            rest = words[n + 1:]
+            if not rest:
+                return None
+            if rest[0] >> 15:
+                ext = 0
+                for v in rest:
+                    if not v >> 15:
+                        return ext * 128 + (v & 0x7F)
+                    ext += v & 0x7FFF
+                return ext * 128
+            return rest[0] & 0x7F
+    return None
+
+
+def usb_parse_setup(msg):
+    """One 10-byte ring message -> dict, or None if its CRC16 is bad (the SIE did not ACK
+    it either)."""
+    if len(msg) != USB_RING_MSG or usb_crc16(msg[:8]) != (msg[8] | msg[9] << 8):
+        return None
+    return {"bmRequestType": msg[0], "bRequest": msg[1], "wValue": msg[2] | msg[3] << 8,
+            "wIndex": msg[4] | msg[5] << 8, "wLength": msg[6] | msg[7] << 8}
+
+
+def usb_abort_plan():
+    """Stop answering IN with data (NAK) until the host arms a new stage."""
+    f = isa.field
+    return [("w", isa.GLOBAL_REGS["DMA_A_CTRL"], f("DMA_CTRL", "ABORT", 1)),
+            ("w", isa.GLOBAL_REGS["EVT_REG"], 0b1011)]
+
+
+def usb_flag_hack():
+    """EVT_REG bit that reads 1 once the host ACKed a status stage armed by
+    usb_in_plan(status=True) (the commit flag, left for the host)."""
+    return 1 << (USB_FLAG_CMT - 4)
+
+
+class UsbLsDevice:
+    """Synchronous (MicroPython) wrapper running the plans on a ProtoCoreDriver."""
+
+    def __init__(self, drv, programs):
+        self.drv = drv
+        self.programs = programs
+        self.ring_read = 0
+
+    def run(self, plan):
+        for step in plan:
+            if step[0] == "w":
+                self.drv.write_reg(step[1], step[2])
+            else:
+                self.drv.write_burst(step[1], step[2])
+
+    def start(self, address=0):
+        self.ring_read = 0
+        self.run(usb_start_plan(self.programs, address))
+
+    def poll_setup(self):
+        """Return the next SETUP request from the ring (None if none yet)."""
+        cur = self.drv.read_reg(isa.GLOBAL_REGS["DMA_B_CUR"]) & 0x3FF
+        if cur - self.ring_read < USB_RING_MSG:
+            return None
+        start = USB_RING_BASE + self.ring_read
+        words = self.drv.sram_read(0, start >> 1, USB_RING_MSG // 2 + 1)
+        raw = [b for w in words for b in (w & 255, w >> 8)][:USB_RING_MSG]
+        self.ring_read += USB_RING_MSG
+        if self.ring_read >= USB_RING_LEN - 5 * USB_RING_MSG and cur == self.ring_read:
+            self.ring_read = 0     # re-arm before DMA-B completes: its done flag is TRIG
+            self.run(usb_ring_plan())
+        return usb_parse_setup(raw) or {"bad_crc": True}
+
+    def arm_in(self, base, length):
+        self.run(usb_in_plan(base, length))
+
+    def arm_status_in(self):
+        self.run(usb_in_plan(0, 0, status=True))
+
+    def status_acked(self):
+        return bool(self.drv.read_reg(isa.GLOBAL_REGS["EVT_REG"]) & usb_flag_hack())
+
+    def set_address(self, address):
+        self.run(usb_address_plan(address))
+
+    def abort_in(self):
+        self.run(usb_abort_plan())
+
+    def watch_reset(self):
+        self.run(usb_reset_watch_plan())
+
+    def reset_seen(self):
+        """Poll the reset watch. On a bus reset, NAK everything, go back to address 0
+        and return True. Re-arms the watch after every SE0."""
+        st = self.drv.la_status()
+        if not st["done"]:
+            return False
+        start = (st["wptr"] - USB_RESET_POST) & 255
+        words = self.drv.sram_read(1, start, USB_RESET_POST)
+        clocks = usb_se0_clocks(words)
+        self.watch_reset()
+        if clocks is None or clocks <= USB_RESET_CLOCKS:
+            return False
+        self.abort_in()
+        self.set_address(0)
+        return True
+
+
+# ====================================================================== 10BASE-T transceiver
+# Host side of firmware/eth_10baset_trx.pasm (40 MHz chip clock). SM0 transmits on uio0
+# (TD, logic level into a line driver whose enable is the pad's output enable), SM1
+# receives on uio1 (RD, from a squelched line receiver). The engines do everything with
+# a wire-timing requirement: link pulses, preamble/SFD, Manchester coding, DPLL clock
+# recovery, SFD hunt, byte assembly and end of frame. DMA-A streams a frame from bank 0
+# and the CRC-32 unit appends the FCS; DMA-B stores a received frame in bank 0 and the
+# CRC-32 unit checks its residue (EVT_REG.CRC32_OK). The CRC-32 unit serves one channel
+# at a time: arm RX (src B) and TX (src A, append) in turn.
+ETH_TX_SM, ETH_RX_SM = 0, 1
+ETH_TD, ETH_RD = 0, 1                  # uio pins
+ETH_FLAG_GO, ETH_FLAG_EOF, ETH_FLAG_TRIG = 0, 1, 2
+ETH_RX_BASE, ETH_RX_MAX = 0, 256       # bank-0 bytes 0..255: received frame (DA .. FCS)
+ETH_TX_BASE = 256                      # bank-0 bytes 256..511: frame to send (DA .. payload)
+ETH_CLOCK_HZ = 40000000
+ETH_NLP_CLOCKS = 16 * ETH_CLOCK_HZ // 1000   # 16 ms link pulse period
+ETH_MIN_FRAME = 60                     # DA .. payload before the FCS (64 bytes with it)
+
+
+def eth_nlp_period(z, x, y):
+    """Clocks between link pulses (rising edge to rising edge) for the TX idle counts."""
+    return (z + 1) * ((x + 1) * (y + 5) + 6) + 7
+
+
+def eth_nlp_counts(clocks):
+    """(z, x, y) giving an NLP period as close to `clocks` as possible (>= 18 clocks)."""
+    best = None
+    for z in range(256):
+        inner = (clocks - 7) / (z + 1) - 6
+        for x in range(256):
+            y = round(inner / (x + 1) - 5)
+            if 0 <= y <= 255:
+                err = abs(eth_nlp_period(z, x, y) - clocks)
+                if best is None or err < best[0]:
+                    best = (err, z, x, y)
+        if best is not None and best[0] == 0:
+            break
+    if best is None:
+        raise ValueError("NLP period out of range")
+    return best[1:]
+
+
+def eth_tx_image(program, nlp_clocks=ETH_NLP_CLOCKS):
+    """The 32-word TX bank image with the NLP counts patched into its SET immediates."""
+    z, x, y = eth_nlp_counts(nlp_clocks)
+    words = list(program.words) + [0] * (isa.IMEM_DEPTH - len(program.words))
+    lab = program.labels
+    for pc, value in ((lab["idle"], z), (lab["mid"], x), (lab["outer"], y)):
+        words[pc] = (words[pc] & ~31) | (value & 31)          # SET X/Y, low 5 bits
+        words[pc + 1] = (words[pc + 1] & ~31) | (value >> 5)  # SET X_HI/Y_HI
+    return words
+
+
+def eth_start_plan(programs, nlp_clocks=ETH_NLP_CLOCKS):
+    """Load and start both engines. programs = assemble_programs(eth_10baset_trx.pasm)."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    tx, rx = programs["tx"], programs["rx"]
+
+    def r(sm, name):
+        return isa.sm_reg(sm, isa.SM_REGS[name])
+
+    def execctrl(bot, top, out_right=False, in_right=False):
+        return bot | top << 6 | int(out_right) << 14 | int(in_right) << 15
+
+    rx_words = list(rx.words) + [0] * (isa.IMEM_DEPTH - len(rx.words))
+    t, k = ETH_TX_SM, ETH_RX_SM
+    data = rx.labels["data"]
+    return [
+        ("w", g["CTRL"], 0),
+        ("w", g["SYS_CFG"], f("SYS_CFG", "SRAM_EN", 1)),          # banked IMEM, SRAM on
+        ("w", g["IMEM_ADDR"], t * isa.IMEM_DEPTH),
+        ("burst", g["IMEM_DATA"], eth_tx_image(tx, nlp_clocks) + rx_words),
+        ("w", g["PIN_OWNER_LO"], t << (2 * ETH_TD)),
+        ("w", g["OD_MASK"], 1 << (8 + ETH_TD)),                   # invert TD: IEEE polarity
+        # TX: one clock per tick, BTU Manchester, autopull from DMA-A
+        ("w", r(t, "CLKDIV"), 1),
+        ("w", r(t, "EXECCTRL"), execctrl(tx.labels["idle"], tx.labels["idle"], True)),
+        ("w", r(t, "PINCTRL"), ETH_TD),
+        ("w", r(t, "BTU_CFG"), 2),
+        ("w", r(t, "BTU_CFG2"), 0x100),
+        ("w", r(t, "SHIFTCTRL"), 0x002),
+        # RX: DPLL on RD (in_base 14 + rs_off 3 = pin 1), both edges, rs_phase 3,
+        # window +-1 clock, carrier-loss flag; pin 14 = decoded bit
+        ("w", r(k, "CLKDIV"), 4 | ((ETH_RD - 14) & 3) << 12 | 1 << 15),
+        ("w", r(k, "CLKFRAC"), 3 << 8),
+        ("w", r(k, "EXECCTRL"), execctrl(rx.labels["w"], rx.labels["w"], False, True)),
+        ("w", r(k, "PINCTRL"), 14 << 4 | 14 << 12),
+        ("w", r(k, "BTU_CFG"), 0),
+        ("w", r(k, "BTU_CFG2"), 8 | 6 << 4 | 8 << 8),
+        ("w", r(k, "SHIFTCTRL"), 0x001),
+        ("w", g["IRQ_REG"], 0x0FFF),
+        ("w", g["EVT_REG"], 0x000F),
+        ("w", g["CTRL"], (0x11 << t) | (0x11 << k)),              # restart + run both
+        # the loops are set after the restart (restart enters at wrap_bot)
+        ("w", r(k, "EXECCTRL"), execctrl(data, data, False, True)),
+        ("w", r(k, "SHIFTCTRL"), 0x101),                          # wrap exit on carrier loss
+        ("w", r(t, "EXECCTRL"), execctrl(tx.labels["pay"], tx.labels["pay"], True)),
+        ("w", r(t, "SHIFTCTRL"), 0x202),                          # wrap exit when data gone
+    ]
+
+
+def eth_rx_plan(base=ETH_RX_BASE, length=ETH_RX_MAX):
+    """Arm DMA-B + CRC-32 (residue check) for the next received frame."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    ctrl = f("DMA_CTRL", "SM", ETH_RX_SM)
+    return [("w", g["DMA_B_CTRL"], f("DMA_CTRL", "ABORT", 1)),
+            ("w", g["DMA_B_CUR"], 0xE000),
+            ("w", g["CRC32_CTRL"], 0x5E),                          # DMA-B, IEEE 802.3, init
+            ("w", g["DMA_B_BASE"], base),
+            ("w", g["DMA_B_LEN"], f("DMA_LEN", "LEN", length) | f("DMA_LEN", "CMT_EN", 1) |
+             f("DMA_LEN", "CMT_SEL", ETH_FLAG_EOF)),
+            ("w", g["IRQ_REG"], 1 << ETH_FLAG_EOF),
+            ("w", g["EVT_REG"], 0b1010),                           # DMA_B_DONE, CRC32_OK
+            ("w", g["DMA_B_CTRL"], ctrl | f("DMA_CTRL", "GO", 1))]
+
+
+def eth_tx_plan(length, base=ETH_TX_BASE):
+    """Send `length` bytes (DA .. payload, >= 60) from bank-0 byte `base` with a hardware
+    FCS: DMA-A waits for the TX engine's TRIG flag, then GO starts the frame."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    ctrl = (f("DMA_CTRL", "SM", ETH_TX_SM) | f("DMA_CTRL", "TX", 1) |
+            f("DMA_CTRL", "TRIG_EN", 1) | f("DMA_CTRL", "TRIG_SEL", ETH_FLAG_TRIG))
+    return [("w", g["DMA_A_CTRL"], f("DMA_CTRL", "ABORT", 1)),
+            ("w", g["DMA_A_CUR"], 0xE000),
+            ("w", g["CRC32_CTRL"], 0x7D),                          # DMA-A, IEEE, append FCS
+            ("w", g["DMA_A_BASE"], base),
+            ("w", g["DMA_A_LEN"], f("DMA_LEN", "LEN", length)),
+            ("w", g["EVT_REG"], 0b0001),                           # DMA_A_DONE
+            ("w", g["DMA_A_CTRL"], ctrl | f("DMA_CTRL", "GO", 1)),
+            ("w", g["IRQ_REG"], 1 << (12 + ETH_FLAG_GO))]          # W1S GO
+
+
+def eth_la_plan(post=0, presc=0):
+    """Arm the RLE logic analyzer (bank 1) on TD/RD; it triggers when RD first goes high
+    (carrier) and stores `post` words from there (0 = 256, the whole ring)."""
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    pins = 1 << ETH_TD | 1 << ETH_RD
+    return [("w", g["LA_CTRL"], f("LA_CTRL", "STOP", 1)),
+            ("w", g["EVT_REG"], 0b0100),                           # LA_DONE
+            ("w", g["LA_PRESC"], presc),
+            ("w", g["LA_TRIG"], (1 << ETH_RD) << 8 | 1 << ETH_RD),
+            ("w", g["LA_POST"], pins << 8 | (post & 0xFF)),
+            ("w", g["LA_CTRL"], f("LA_CTRL", "ARM", 1) | f("LA_CTRL", "TRIG_MODE", 1))]
+
+
+def la_runs(words):
+    """LA words (oldest first) -> [(pins, ticks since the previous value)]; the first
+    value's delta is None. EXT words before the first value are dropped."""
+    return ProtoCoreDriver.rle_decode(words)
+
+
+def manchester_decode(levels, half=2):
+    """Independent IEEE 802.3 Manchester decoder for a per-clock TD/RD trace starting at
+    the first half of the first bit: returns (bits, leftover levels after the last bit).
+    Every half bit must hold one level for exactly `half` clocks and every bit needs its
+    mid-bit transition (value = level after it)."""
+    bits, n = [], 0
+    while n + 2 * half <= len(levels):
+        a, b = levels[n:n + half], levels[n + half:n + 2 * half]
+        if len(set(a)) != 1 or len(set(b)) != 1 or a[0] == b[0]:
+            break
+        bits.append(b[0])
+        n += 2 * half
+    return bits, levels[n:]
+
+
+def bits_to_bytes(bits):
+    return bytes(sum(bits[i + j] << j for j in range(8)) for i in range(0, len(bits) - 7, 8))
+
+
+def ip_checksum(data):
+    data = bytes(data) + (b"\0" if len(data) % 2 else b"")
+    s = sum(data[i] << 8 | data[i + 1] for i in range(0, len(data), 2))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
+def eth_pad(frame):
+    """Pad DA .. payload to the 60-byte minimum (the FCS makes it 64)."""
+    return bytes(frame) + b"\0" * max(0, ETH_MIN_FRAME - len(frame))
+
+
+def arp_request(src_mac, src_ip, target_ip):
+    """Broadcast ARP who-has (60 bytes, no FCS)."""
+    return eth_pad(b"\xff" * 6 + bytes(src_mac) + b"\x08\x06" + b"\x00\x01\x08\x00\x06\x04" +
+                   b"\x00\x01" + bytes(src_mac) + bytes(src_ip) + b"\0" * 6 + bytes(target_ip))
+
+
+def arp_reply(request, my_mac, my_ip):
+    """ARP is-at for a who-has addressed to my_ip, or None (60 bytes, no FCS)."""
+    req = bytes(request)
+    if len(req) < 42 or req[12:14] != b"\x08\x06" or req[14:22] != \
+            b"\x00\x01\x08\x00\x06\x04\x00\x01" or req[38:42] != bytes(my_ip):
+        return None
+    sha, spa = req[22:28], req[28:32]
+    return eth_pad(sha + bytes(my_mac) + b"\x08\x06" + b"\x00\x01\x08\x00\x06\x04\x00\x02" +
+                   bytes(my_mac) + bytes(my_ip) + sha + spa)
+
+
+def icmp_echo_reply(request, my_mac, my_ip):
+    """ICMP echo reply for an IPv4 echo request to my_ip, or None (no FCS)."""
+    req = bytes(request)
+    if len(req) < 42 or req[12:14] != b"\x08\x00" or req[14] >> 4 != 4:
+        return None
+    ihl = (req[14] & 15) * 4
+    ip = req[14:14 + (req[16] << 8 | req[17])]
+    if ip[9] != 1 or ip[16:20] != bytes(my_ip) or ip_checksum(ip[:ihl]) != 0:
+        return None
+    icmp = bytearray(ip[ihl:])
+    if not icmp or icmp[0] != 8:
+        return None
+    icmp[0], icmp[2], icmp[3] = 0, 0, 0
+    c = ip_checksum(icmp)
+    icmp[2], icmp[3] = c >> 8, c & 255
+    hdr = bytearray(ip[:ihl])
+    hdr[8] = 64
+    hdr[12:16], hdr[16:20] = ip[16:20], ip[12:16]
+    hdr[10] = hdr[11] = 0
+    c = ip_checksum(hdr)
+    hdr[10], hdr[11] = c >> 8, c & 255
+    return eth_pad(req[6:12] + bytes(my_mac) + b"\x08\x00" + bytes(hdr) + bytes(icmp))
+
+
+class Eth10BaseTTrx:
+    """Synchronous (MicroPython) wrapper running the plans on a ProtoCoreDriver."""
+
+    def __init__(self, drv, programs, mac, ip):
+        self.drv = drv
+        self.programs = programs
+        self.mac, self.ip = bytes(mac), bytes(ip)
+
+    def run(self, plan):
+        for step in plan:
+            if step[0] == "w":
+                self.drv.write_reg(step[1], step[2])
+            else:
+                self.drv.write_burst(step[1], step[2])
+
+    def start(self, nlp_clocks=ETH_NLP_CLOCKS):
+        self.run(eth_start_plan(self.programs, nlp_clocks))
+        self.arm_rx()
+
+    def arm_rx(self):
+        self.run(eth_rx_plan())
+
+    def poll_rx(self):
+        """None while no frame has ended; else (frame bytes DA .. FCS, crc_ok)."""
+        st = self.drv.dma_status("B")
+        if not st["done"]:
+            return None
+        evt = self.drv.read_reg(isa.GLOBAL_REGS["EVT_REG"])
+        n = min(st["count"], ETH_RX_MAX)
+        words = self.drv.sram_read(0, ETH_RX_BASE >> 1, (n + 1) >> 1)
+        frame = bytes(b for w in words for b in (w & 255, w >> 8))[:n]
+        return frame, bool(evt >> isa.EVENTS["CRC32_OK"] & 1)
+
+    def send(self, frame):
+        """Queue DA .. payload (padded to 60 bytes); the hardware appends the FCS."""
+        frame = eth_pad(frame)
+        if len(frame) > 512 - ETH_TX_BASE:
+            raise ValueError("frame too long for the TX buffer")
+        data = frame + (b"\0" if len(frame) % 2 else b"")
+        self.drv.sram_write(0, ETH_TX_BASE >> 1,
+                            [data[i] | data[i + 1] << 8 for i in range(0, len(data), 2)])
+        self.run(eth_tx_plan(len(frame)))
+
+    def tx_done(self):
+        return bool(self.drv.dma_status("A")["done"])
+
+    def reply(self, frame, crc_ok):
+        """Answer an ARP who-has or ICMP echo for our address. Frames with a bad FCS
+        are dropped. Returns the reply sent, or None."""
+        if not crc_ok:
+            return None
+        body = frame[:-4]
+        out = arp_reply(body, self.mac, self.ip) or icmp_echo_reply(body, self.mac, self.ip)
+        if out is not None:
+            self.send(out)
+        return out
+
+    def la_arm(self, post=0):
+        self.run(eth_la_plan(post))
+
+    def la_capture(self):
+        """After LA_DONE: the captured [(pins, ticks)] runs from the trigger on."""
+        return la_runs(self.drv.la_read())

@@ -1,0 +1,5 @@
+`verilator_config
+// Waivers for the unmodified IHP behavioural SRAM model (see README.md here).
+// They cover only these vendor files; the ProtoCore RTL lints with zero waivers.
+lint_off -rule DECLFILENAME -file "*/sram_model/RM_IHPSG13_1P_core_behavioral_bm_bist.v"
+lint_off -rule UNUSEDSIGNAL -file "*/sram_model/RM_IHPSG13_1P_core_behavioral_bm_bist.v" -match "*A_DLY*"

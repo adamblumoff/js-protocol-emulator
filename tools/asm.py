@@ -1,4 +1,16 @@
-"""Two-pass ProtoCore assembler. Run as a module or as python tools/asm.py FILE."""
+"""Two-pass ProtoCore v2 assembler. Run as a module or as python tools/asm.py FILE.
+
+v2 syntax on top of v1:
+  * programs, labels, `.origin` and wrap bounds span 0..63 (a program that
+    uses addresses 32..63 needs pair mode, see `AssembledProgram.wide`);
+  * `JMP X!=Y, target` (condition 6);
+  * `WAIT pol IRQ n` / `IRQ ... n` take n = 0..15: n[2:0] selects one of the
+    8 flags (0..3 IRQ flags, 4..7 event flags), n[3] is the WAIT auto-clear bit;
+  * `SET dst, label` takes a label below 32 as its immediate;
+  * `IRQ CRC_RST` (BTU_RST with index[0] = 1) reloads only the CRC;
+  * `OUT dst, STUFF_FLUSH`, `OUT dst, CRC_BIT` and `OUT dst, CRC_ALL` are the BTU
+    sub-ops (count 2 / 3 / 4 with the btu bit set).
+"""
 import argparse
 import re
 from dataclasses import dataclass
@@ -19,14 +31,21 @@ class AssembledProgram:
     labels: dict
     source_map: dict  # absolute PC -> 1-based source line
 
+    @property
+    def wide(self):
+        """True if the program reaches past 31 and therefore needs pair mode."""
+        return self.origin + len(self.words) > isa.IMEM_DEPTH or self.wrap_top >= isa.IMEM_DEPTH
 
-COND = dict(zip(("ALWAYS", "!X", "X--", "!Y", "Y--", "PIN", "!OSRE", "FLAG"),
+
+COND = dict(zip(("ALWAYS", "!X", "X--", "!Y", "Y--", "PIN", "X!=Y", "FLAG"),
                 (isa.JMP_CONDITIONS[k] for k in
-                 ("ALWAYS", "NOT_X", "X_DEC", "NOT_Y", "Y_DEC", "PIN", "NOT_OSRE", "FLAG"))))
+                 ("ALWAYS", "NOT_X", "X_DEC", "NOT_Y", "Y_DEC", "PIN", "X_NE_Y", "FLAG"))))
 WAIT_SRC = {"PIN": isa.WAIT_SOURCES["REL_PIN"], "ABS": isa.WAIT_SOURCES["ABS_PIN"],
             "IRQ": isa.WAIT_SOURCES["IRQ"], "EDGE": isa.WAIT_SOURCES["EDGE"]}
 SPECIAL = {"TS_LO": 1, "TS_HI": 2, "CRC_LO": 3, "CRC_HI": 4}
 SIDE = {k: isa.SIDESET[v] for k, v in (("0", "LOW"), ("1", "HIGH"), ("TOG", "TOGGLE"))}
+SUBOP = {k: isa.OUT_BTU_SUBOPS[k] for k in ("STUFF_FLUSH", "CRC_BIT", "CRC_ALL")}
+MAX_PC = 2 * isa.IMEM_DEPTH  # pair mode: 64 words
 TRANSFORM = {k: isa.MOV_OPS[v] for k, v in
              (("~", "INVERT"), ("::", "BITREV"), ("HI", "HI_BYTE"))}
 
@@ -64,6 +83,9 @@ def _encode(line, labels):
     elif op == "WAIT" and len(args) in (3, 4) and args[3:] in ([], ["TIMEOUT"]):
         bits |= (_number(args[0], 0, 1) << 7 | WAIT_SRC[args[1]] << 5 |
                  bool(args[3:]) << 4 | _number(args[2], 0, 15))
+    elif (op == "OUT" and len(args) == 2 and args[1] in SUBOP
+          and args[0] != "CRC_FEED"):
+        bits |= isa.OUT_DESTINATIONS[args[0]] << 5 | 1 << 4 | SUBOP[args[1]]
     elif op in ("IN", "OUT") and len(args) in (2, 3) and args[2:] in ([], ["BTU"]):
         table = isa.IN_SOURCES if op == "IN" else isa.OUT_DESTINATIONS
         bits |= table[args[0]] << 5 | bool(args[2:]) << 4 | _number(args[1], 1, 8) % 8
@@ -82,7 +104,9 @@ def _encode(line, labels):
         transform = TRANSFORM[args[1]] if len(args) == 3 else 0
         bits |= isa.MOV_DESTINATIONS[args[0]] << 5 | transform << 3 | isa.MOV_SOURCES[args[-1]]
     elif op == "IRQ" and args:
-        if args in (["BTU_RST"], ["RESYNC"], ["STAMP"], ["STAMP", "HI"]):
+        if args == ["CRC_RST"]:
+            bits |= isa.IRQ_MODES["BTU_RST"] << 4 | 1
+        elif args in (["BTU_RST"], ["RESYNC"], ["STAMP"], ["STAMP", "HI"]):
             bits |= isa.IRQ_MODES[args[0]] << 4 | (args[1:] == ["HI"])
         else:
             flags = args[:-1]
@@ -90,7 +114,10 @@ def _encode(line, labels):
                 raise ValueError("invalid IRQ modifiers")
             bits |= ("CLEAR" in flags) << 7 | ("WAIT" in flags) << 6 | _number(args[-1], 0, 15)
     elif op == "SET" and len(args) == 2:
-        bits |= isa.SET_DESTINATIONS[args[0]] << 5 | _number(args[1], 0, 31)
+        imm = labels[args[1]] if args[1] in labels else _number(args[1], 0, 31)
+        if not 0 <= imm <= 31:
+            raise ValueError(f"label {args[1]} = {imm} does not fit a 5-bit SET immediate")
+        bits |= isa.SET_DESTINATIONS[args[0]] << 5 | imm
     else:
         raise ValueError(f"invalid instruction {line.strip()}")
     return isa.OPCODES[op] << 13 | bits
@@ -110,7 +137,7 @@ def assemble(source):
             match = re.match(r"^([A-Za-z_]\w*):\s*", line)
             if match:
                 label = match[1]
-                if pc >= isa.IMEM_DEPTH or label.upper() in normalized:
+                if pc >= MAX_PC or label.upper() in normalized:
                     raise ValueError(f"invalid or duplicate label {label}")
                 labels[label] = normalized[label.upper()] = pc
                 line = line[match.end():]
@@ -120,7 +147,7 @@ def assemble(source):
             if directive[0] == ".origin":
                 if seen_origin or lines or labels or bottom is not None or len(directive) != 2:
                     raise ValueError(".origin must precede the program")
-                origin = _number(directive[1], 0, isa.IMEM_DEPTH - 1)
+                origin = _number(directive[1], 0, MAX_PC - 1)
                 seen_origin = True
             elif directive == [".wrap_target"]:
                 if bottom is not None:
@@ -131,8 +158,8 @@ def assemble(source):
                     raise ValueError("invalid .wrap")
                 top = pc - 1
             else:
-                if pc >= isa.IMEM_DEPTH:
-                    raise ValueError("program exceeds IMEM")
+                if pc >= MAX_PC:
+                    raise ValueError("program exceeds the 64-word paired IMEM")
                 source_map[pc] = lineno
                 lines.append(line)
         except ValueError as exc:
@@ -150,6 +177,30 @@ def assemble(source):
     return AssembledProgram(words, origin, bottom, top, labels, source_map)
 
 
+def assemble_programs(source):
+    """Assemble a multi-program file. Each program starts with a `.program NAME` line;
+    returns {name: AssembledProgram} in file order."""
+    if isinstance(source, Path):
+        source = source.read_text()
+    sections, name, lines = {}, None, []
+    for raw in source.splitlines():
+        match = re.match(r"^\s*\.program\s+(\w+)\s*(?:[;#].*)?$", raw)
+        if match:
+            if name is not None:
+                sections[name] = lines
+            name, lines = match[1], []
+            if name in sections:
+                raise ValueError(f"duplicate .program {name}")
+        elif name is not None:
+            lines.append(raw)
+        elif re.split("[;#]", raw, maxsplit=1)[0].strip():
+            raise ValueError("code before the first .program")
+    if name is None:
+        raise ValueError("no .program sections")
+    sections[name] = lines
+    return {k: assemble("\n".join(v)) for k, v in sections.items()}
+
+
 def _name(table, value):
     return next(k for k, v in table.items() if v == value)
 
@@ -163,7 +214,7 @@ def disassemble(word):
     field, low = a >> 5, a & 15
     raw = f".word 0x{word:04x}"
     if op == "JMP":
-        cond = "" if delay == 0 else _name(COND, delay) + " "
+        cond = "" if delay == 0 else _name(COND, delay) + ", "
         line, delay = f"JMP {cond}{a & 63}", a >> 6
     elif op == "WAIT":
         line = f"WAIT {a >> 7} {_name(WAIT_SRC, field & 3)} {low}" + (" TIMEOUT" if a & 16 else "")
@@ -171,7 +222,11 @@ def disassemble(word):
         if low > 7:
             return raw
         table = isa.IN_SOURCES if op == "IN" else isa.OUT_DESTINATIONS
-        line = f"{op} {_name(table, field)}, {low or 8}" + (" BTU" if a & 16 else "")
+        subop = {v: k for k, v in SUBOP.items()}.get(low)
+        if op == "OUT" and a & 16 and subop and field != isa.OUT_DESTINATIONS["CRC_FEED"]:
+            line = f"OUT {_name(table, field)}, {subop}"
+        else:
+            line = f"{op} {_name(table, field)}, {low or 8}" + (" BTU" if a & 16 else "")
     elif op == "FIFO":
         special = a & 31
         if special > 4 or (a & 128 and special):
@@ -190,6 +245,8 @@ def disassemble(word):
         mode = a >> 4 & 3
         if mode == 0:
             line = "IRQ " + ("CLEAR " if a & 128 else "SET ") + ("WAIT " if a & 64 else "") + str(low)
+        elif a == 17:
+            line = "IRQ CRC_RST"
         elif a in (16, 32, 48, 49):
             line = "IRQ " + _name(isa.IRQ_MODES, mode) + (" HI" if a == 49 else "")
         else:

@@ -7,17 +7,23 @@
  * in the clk domain, so SCK must stay high and low for at least 2 clk periods
  * each (f_SCK <= f_clk / 6 is a comfortable margin).
  *
- * Read  (wr=0): on the 8th SCK rising edge reg_addr is latched and reg_rd_en
- *               pulses for exactly one clk. During that clk the parent's
- *               combinational read mux drives reg_rdata, which is captured into
- *               the MISO shift register (RX_FIFO pops on the same edge, so the
- *               captured byte is the pre-pop head). MISO then shifts out
- *               rdata[15] on the falling edge after bit 7, rdata[14] after
- *               bit 8, and so on.
+ * Read  (wr=0): on the 8th SCK rising edge reg_addr is latched and both
+ *               reg_rd_en (capture) and reg_rd_fx (side effect) pulse for
+ *               exactly one clk. During that clk the parent's combinational
+ *               read mux drives reg_rdata, which is captured into the MISO
+ *               shift register (RX_FIFO pops on the same edge, so the captured
+ *               byte is the pre-pop head). MISO then shifts out rdata[15] on
+ *               the falling edge after bit 7, rdata[14] after bit 8, and so on.
+ *               Burst read (v2): on the 24th SCK rising edge (and every 16th
+ *               after it) reg_rd_en pulses again to capture the next word with
+ *               NO side effect; its side effect (reg_rd_fx: RX_FIFO pop,
+ *               SRAM_DATA increment + prefetch) fires only on the next SCK
+ *               rising edge, i.e. only if the host keeps clocking. A plain
+ *               24-bit read therefore has exactly one side effect, as in v1.
  * Write (wr=1): on the 24th SCK rising edge reg_wr_en pulses for one clk with
  *               reg_addr / reg_wdata. While CS_N stays low, every further 16
  *               SCK rising edges produce another write to the same address
- *               (burst writes, used for IMEM_DATA and TX_FIFO streaming).
+ *               (burst writes, used for IMEM_DATA, TX_FIFO and SRAM_DATA).
  * CS_N high resets the frame state immediately.
  */
 
@@ -35,7 +41,8 @@ module host_spi (
     output reg  [6:0]  reg_addr,
     output reg  [15:0] reg_wdata,
     output reg         reg_wr_en,
-    output reg         reg_rd_en,
+    output reg         reg_rd_en,   // capture strobe: reg_rdata is sampled this clk
+    output reg         reg_rd_fx,   // side-effect strobe for the captured read
     input  wire [15:0] reg_rdata
 );
 
@@ -63,7 +70,9 @@ module host_spi (
   wire sck_rise = ~cs_n & sck & ~sck_prev;
   wire sck_fall = ~cs_n & ~sck & sck_prev;
 
-  reg [4:0]  bit_cnt;   // number of SCK rising edges seen in this frame (saturates at 24)
+  // Number of SCK rising edges seen in this frame. 24 marks "read word captured,
+  // side effect pending on the next rising edge" (or a finished write frame).
+  reg [4:0]  bit_cnt;
   reg        is_wr;
   reg [14:0] rx_sr;     // MOSI shift register
   reg [15:0] tx_sr;     // MISO shift register
@@ -79,9 +88,11 @@ module host_spi (
       reg_wdata <= 16'd0;
       reg_wr_en <= 1'b0;
       reg_rd_en <= 1'b0;
+      reg_rd_fx <= 1'b0;
     end else begin
       reg_wr_en <= 1'b0;
       reg_rd_en <= 1'b0;
+      reg_rd_fx <= 1'b0;
 
       // Capture read data during the single reg_rd_en cycle.
       if (reg_rd_en) tx_sr <= reg_rdata;
@@ -97,7 +108,10 @@ module host_spi (
             // Command byte complete: {wr, addr[6:0]} = {rx_sr[6:0], mosi}
             is_wr    <= rx_sr[6];
             reg_addr <= {rx_sr[5:0], mosi};
-            if (!rx_sr[6]) reg_rd_en <= 1'b1;
+            if (!rx_sr[6]) begin
+              reg_rd_en <= 1'b1;
+              reg_rd_fx <= 1'b1;
+            end
             bit_cnt  <= 5'd8;
           end else if (bit_cnt == 5'd23) begin
             if (is_wr) begin
@@ -105,15 +119,21 @@ module host_spi (
               reg_wr_en <= 1'b1;
               bit_cnt   <= 5'd8;   // burst: next 16 bits target the same address
             end else begin
-              bit_cnt   <= 5'd24;  // read frame done; ignore further clocks
+              reg_rd_en <= 1'b1;   // burst: capture the next word (no side effect yet)
+              bit_cnt   <= 5'd24;
             end
-          end else if (bit_cnt != 5'd24) begin
+          end else if (bit_cnt == 5'd24) begin
+            if (!is_wr) begin
+              reg_rd_fx <= 1'b1;   // host kept clocking: commit the captured read
+              bit_cnt   <= 5'd9;   // this edge sampled bit 15 of the burst word
+            end
+          end else begin
             bit_cnt <= bit_cnt + 5'd1;
           end
         end
 
         if (sck_fall) begin
-          if (!is_wr && (bit_cnt >= 5'd8) && (bit_cnt != 5'd24)) begin
+          if (!is_wr && (bit_cnt >= 5'd8)) begin
             miso  <= tx_sr[15];
             tx_sr <= {tx_sr[14:0], 1'b0};
           end else begin

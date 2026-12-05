@@ -3,6 +3,7 @@
 
 import argparse
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,12 @@ from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 CAD_BIN = Path.home() / ".local/opt/oss-cad-suite/bin"
-RTL = ("project.v", "host_spi.v", "bitstream_unit.v", "proto_engine.v", "protocore_top.v")
+RTL = (
+    "project.v", "host_spi.v", "bitstream_unit.v", "proto_engine.v",
+    "protocore_top.v", "sram_port.v", "mem_subsys.v", "dma_engine.v",
+    "crc32_unit.v", "logic_analyzer.v",
+)
+SRAM_MODELS = Path("test/sram_model")
 
 # This bench exercises the production wrapper through SPI and the physical pads.
 # It is self-contained so the default run works without a Cocotb installation.
@@ -235,8 +241,8 @@ MUTANTS = (
            "out_shr ? (osr << n_out) : (osr >> n_out)",
            "spi", "out_shift"),
     Mutant("M05", "proto_engine", "Apply WAIT side-set on stalled cycles",
-           "proto_engine.v", "exec & ~stall & (ss_mode != `SS_NONE)",
-           "exec & (~stall | (op == `OP_WAIT)) & (ss_mode != `SS_NONE)",
+           "proto_engine.v", "ss_apply = complete &",
+           "ss_apply = (complete | (exec & (op == `OP_WAIT))) &",
            "engine_stall", "bmc"),
     Mutant("M06", "proto_engine", "Skip the X_DEC decrement when X is zero",
            "proto_engine.v", "jt   = (x_reg != 8'd0);\n              x_we = 1'b1;",
@@ -246,12 +252,10 @@ MUTANTS = (
            "proto_engine.v", "push & ((cnt != DCNT) | do_pop)", "push",
            "pc_fifo", "prove"),
     Mutant("M08", "bitstream_unit", "Replace CRC feedback XOR with OR",
-           "bitstream_unit.v", "(crc_lsb ? crc_reg[0] : crc_top) ^ crc_in",
-           "(crc_lsb ? crc_reg[0] : crc_top) | crc_in",
+           "bitstream_unit.v", "crc_out ^ crc_in", "crc_out | crc_in",
            "btu", "prove"),
     Mutant("M09", "bitstream_unit", "Consume TX data during a stuff bit",
-           "bitstream_unit.v", "assign tx_consume = tx_commit & ~tx_stuff;",
-           "assign tx_consume = tx_commit;",
+           "bitstream_unit.v", "is_flush | ~tx_stuff", "1'b1",
            "btu", "prove"),
     Mutant("M10", "bitstream_unit", "Reverse NRZI toggle polarity",
            "bitstream_unit.v", "(nrzi_inv ? cbit : ~cbit)", "(nrzi_inv ? ~cbit : cbit)",
@@ -262,6 +266,33 @@ MUTANTS = (
     Mutant("M12", "protocore_top", "Subtract linked FIFO source offset",
            "protocore_top.v", "KID + tx_src_k", "KID - tx_src_k",
            "spi", "linked_fifo"),
+    Mutant("M13", "pc_fifo", "Truncate the depth-eight FIFO count to three bits",
+           "proto_engine.v", "reg [3:0]         cnt;", "reg [2:0]         cnt;",
+           "pc_fifo", "prove"),
+    Mutant("M14", "protocore_top", "Ignore PC bit 5 when fetching in pair mode",
+           "protocore_top.v", "(wide_k & pc_all[6*k+5]) ?", "1'b0 ?",
+           "protocore_safety", "bmc"),
+    Mutant("M15", "sram_port", "Bypass the SRAM enable on macro requests",
+           "sram_port.v", "go = en & req", "go = req",
+           "mem_subsys", "port"),
+    Mutant("M16", "dma_engine", "Swap the high and low SRAM byte masks",
+           "dma_engine.v", "byte_a[0] ? 16'hFF00 : 16'h00FF",
+           "byte_a[0] ? 16'h00FF : 16'hFF00",
+           "mem_subsys", "prove"),
+    Mutant("M17", "crc32_unit", "Feed reflected CRC bytes most significant bit first",
+           "crc32_unit.v", "fb = t[0] ^ d[b];", "fb = t[0] ^ d[7-b];",
+           "crc32", "prove"),
+    Mutant("M18", "bitstream_unit", "Count runs of zeros in USB TX mode",
+           "bitstream_unit.v", "tx_run  <= tx_run_data;",
+           "tx_run  <= (ones_only && !dbit) ? tx_run_inc : tx_run_data;",
+           "btu", "prove"),
+    Mutant("M19", "proto_engine", "Accept another DPLL edge in the same window",
+           "proto_engine.v", "(dp_in & ~win_hit)", "dp_in",
+           "engine_stall", "bmc"),
+    Mutant("M20", "protocore_top", "Leave push-pull pads enabled when their owner stops",
+           "protocore_top.v", "run_eff[own] & (od_reg[p] ? ~raw_v : raw_oe)",
+           "(od_reg[p] ? (run_eff[own] & ~raw_v) : raw_oe)",
+           "protocore_safety", "bmc"),
 )
 
 
@@ -304,8 +335,10 @@ def run_formal(work, suite, task):
 def build_spi(work):
     image = work / "spi.vvp"
     process = run(
-        ["iverilog", "-g2012", "-I", "src", "-s", "mutation_spi_tb", "-o", str(image),
-         "mutation_spi_tb.sv", *(f"src/{name}" for name in RTL)], work, 15,
+        ["iverilog", "-g2012", "-DFUNCTIONAL", "-DSIM", "-I", "src", "-s", "mutation_spi_tb", "-o", str(image),
+         "mutation_spi_tb.sv", *(f"src/{name}" for name in RTL),
+         *(str(path.relative_to(work)) for path in sorted((work / SRAM_MODELS).glob("*.v")))],
+        work, 15,
     )
     if process.returncode:
         raise RuntimeError(f"Icarus compilation failed:\n{process.stdout}")
@@ -335,6 +368,8 @@ def prepare(work, clean, with_cocotb):
     if with_cocotb:
         for folder in ("test", "tools", "firmware"):
             shutil.copytree(clean / folder, work / folder)
+    else:
+        shutil.copytree(clean / SRAM_MODELS, work / SRAM_MODELS)
 
 
 def run_cocotb(work):
@@ -389,6 +424,13 @@ def test_mutant(mutant, work, with_cocotb):
     return oracle, outcome
 
 
+def rtl_checksums(root):
+    return {
+        str(path.relative_to(root)): sha256(path.read_bytes()).hexdigest()
+        for path in sorted((root / "src").glob("*.v"))
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -397,16 +439,21 @@ def main():
     )
     options = parser.parse_args()
     rows = []
+    before = rtl_checksums(ROOT)
     with tempfile.TemporaryDirectory(prefix="protocore-mutation-") as directory:
         scratch = Path(directory)
         clean = scratch / "clean"
         shutil.copytree(ROOT / "src", clean / "src")
+        if rtl_checksums(clean) != before:
+            parser.exit(2, "RTL changed while taking the baseline snapshot.\n")
         if options.with_cocotb:
             for folder in ("test", "tools", "firmware"):
                 shutil.copytree(
                     ROOT / folder, clean / folder,
                     ignore=shutil.ignore_patterns("sim_build", "__pycache__", "results.xml", "*.fst"),
                 )
+        else:
+            shutil.copytree(ROOT / SRAM_MODELS, clean / SRAM_MODELS)
 
         baseline = scratch / "baseline"
         prepare(baseline, clean, options.with_cocotb)
@@ -439,15 +486,21 @@ def main():
                 "status": status, "outcome": asdict(outcome),
             })
 
+    after = rtl_checksums(ROOT)
+    if after != before:
+        parser.exit(2, "RTL SHA-256 checksums changed during the mutation audit.\n")
+
     killed = sum(row["status"] == "KILLED" for row in rows)
     total = len(rows)
     percentage = 100 * killed / total
     report = ROOT / "formal" / "mutation_report.json"
     report.write_text(json.dumps({
         "baseline": "PASS", "with_cocotb": options.with_cocotb, "killed": killed,
-        "total": total, "kill_rate_percent": percentage, "mutants": rows,
+        "total": total, "kill_rate_percent": percentage,
+        "rtl_sha256": {"before": before, "after": after}, "mutants": rows,
     }, indent=2) + "\n")
     print(f"Kill Rate ({killed}/{total} = {percentage:.0f}%)")
+    print(f"SHA-256: all {len(before)} source files unchanged")
     print(f"Report: {report.relative_to(ROOT)}")
     return 0 if killed == total else 1
 

@@ -13,7 +13,7 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 55,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
@@ -30,6 +30,58 @@
   "//": "If you need a custom clock configuration, read the following documentation first:",
   "//": "https://tinytapeout.com/faq/#how-can-i-map-an-additional-external-clock-to-one-of-the-gpios",
   "CLOCK_PORT": "clk",
+
+  "//": "======== Two IHP SRAM macros (RM_IHPSG13_1P_256x16_c2_bm_bist) ========",
+
+  "//": "Insert the Project.ExtendPowerStripes step (librelane_plugin_sram_pdn.py) after the PDN generator.",
+  "meta": {
+    "flow": "Classic",
+    "substituting_steps": { "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes" }
+  },
+
+  "//": "Macro views straight from the PDK (sg13cmos5l_sram is a link to sg13g2_sram).",
+  "//": "Both instances sit on the bottom edge, flipped (FS) so their pins (on the macro's bottom edge) face up",
+  "//": "towards the logic. sram0 at x = 3.36 puts its power columns under the PDN stripes; sram1 at",
+  "//": "x = 3.36 + 24 * 11.24 = 273.12 keeps the same 44.96 um stripe phase and leaves a 32.96 um channel.",
+  "//": "sram0 / sram1 are instantiated directly in tt_um_adamblumoff_protocore (src/project.v).",
+  "MACROS": {
+    "RM_IHPSG13_1P_256x16_c2_bm_bist": {
+      "instances": {
+        "sram0": { "location": [3.36, 3.78], "orientation": "FS" },
+        "sram1": { "location": [273.12, 3.78], "orientation": "FS" }
+      },
+      "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x16_c2_bm_bist.gds"],
+      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x16_c2_bm_bist.lef"],
+      "lib": {
+        "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_256x16_c2_bm_bist_typ_1p20V_25C.lib"],
+        "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_256x16_c2_bm_bist_fast_1p32V_m55C.lib"],
+        "*_slow_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_256x16_c2_bm_bist_slow_1p08V_125C.lib"]
+      }
+    }
+  },
+
+  "//": "Each SRAM has two supply rails (VDD!, VDDARRAY!) and one ground rail (VSS!).",
+  "PDN_MACRO_CONNECTIONS": [
+    "sram0 VPWR VGND VDD! VSS!",
+    "sram0 VPWR VGND VDDARRAY! VSS!",
+    "sram1 VPWR VGND VDD! VSS!",
+    "sram1 VPWR VGND VDDARRAY! VSS!"
+  ],
+
+  "//": "PDN: Skip connecting the SRAMs by pdngen; they are powered by ExtendPowerStripes instead.",
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "//": "Extra power stripe pairs over the SRAMs' bit-cell arrays, for better power delivery to the macros.",
+  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+  "//": "pdngen checks the SRAMs' power connections before ExtendPowerStripes makes them, so errors are expected at this stage.",
+  "ERROR_ON_PDN_VIOLATIONS": 0,
+
+  "//": "Magic DRC flags many errors inside the SRAM macro (seen in the SG13G2 SRAM projects).",
+  "//": "The Tiny Tapeout precheck runs the full KLayout DRC deck on the final GDS instead.",
+  "RUN_MAGIC_DRC": 0,
+
+  "//": "Magic extracts the SRAM from its LEF abstract, so the power stripes crossing the macro's",
+  "//": "Metal4 obstruction show up as illegal overlaps (there is no metal there in the GDS).",
+  "ERROR_ON_ILLEGAL_OVERLAPS": 0,
 
   "//": "Configuration docs: https://librelane.readthedocs.io/en/latest/reference/configuration.html",
 
@@ -58,8 +110,12 @@
   "IO_PIN_H_LENGTH": 2,
   "IO_PIN_V_LENGTH": 2,
 
-  "PDN_VPITCH": 50.0,
+  "//": "PDN stripes matched to the SRAMs' Metal4 power columns: 44.96 = 4 x 11.24 um column pitch,",
+  "//": "2.1 + 3.52 = 5.62 um from VPWR to VGND as in the macro, first VPWR stripe centred at 9.03 um.",
+  "PDN_VPITCH": 44.96,
   "PDN_VWIDTH": 2.1,
+  "PDN_VSPACING": 3.52,
+  "PDN_VOFFSET": 6.15,
 
   "//": "Clock",
   "RUN_CTS": 1,

@@ -13,7 +13,7 @@ An open-source, reprogrammable protocol emulator ASIC designed for the **Jane St
 - `spec/` — Single-source ISA YAML (`isa.yaml`) and cycle-exact semantics contract (`semantics.md`)
 - `src/` — Synthesizable Verilog-2005 RTL (`project.v`, `protocore_top.v`, `proto_engine.v`, `bitstream_unit.v`, `host_spi.v`, `isa_defs.vh`)
 - `tools/` — ISA generator (`gen_isa.py`), assembler/disassembler (`asm.py`), cycle-accurate golden ISS (`iss.py`), RP2350 MicroPython driver (`rp2350_driver.py`), and RTL mutation tester (`mutate.py`)
-- `firmware/` — 8 protocol programs (`uart_tx`, `uart_rx`, `spi_master`, `i2c_master`, `ps2_rx`, `usb_ls_tx`, `eth_10baset_tx`, `bridge_sniffer`)
+- `firmware/` — 9 protocol programs (`uart_tx`, `uart_rx`, `spi_master`, `i2c_master`, `ps2_rx`, `usb_ls_tx`, `usb_ls_device` (two 64-word engine pairs: a bidirectional low-speed USB device SIE), `eth_10baset_tx`, `bridge_sniffer`)
 - `test/` — Gate-level-compatible cocotb protocol + lockstep differential test suite
 - `formal/` — SymbiYosys formal verification proofs (k-induction, BMC, cover) and mutation report
 - `tests_py/` — Assembler and golden ISS pytest suite

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Adam Blumoff
 # SPDX-License-Identifier: Apache-2.0
-"""ProtoCore cocotb suite for RTL and the post-route gate-level netlist.
+"""ProtoCore v2 cocotb suite for RTL and the post-route gate-level netlist.
 
 Every test touches only the Tiny Tapeout top-level pins (clk, rst_n, ena,
 ui_in, uio_in, uo_out, uio_out, uio_oe), so the same file runs with
@@ -36,6 +36,8 @@ if str(ROOT) not in sys.path:
 from tools import isa_constants as isa  # noqa: E402
 from tools.asm import assemble  # noqa: E402
 from tools.iss import ProtoCoreISS  # noqa: E402
+from tools.asm import assemble_programs  # noqa: E402
+from tools import rp2350_driver as usbdrv  # noqa: E402
 from tools.rp2350_driver import ethernet_words  # noqa: E402
 
 GATES = os.environ.get("GATES") == "yes"
@@ -91,6 +93,7 @@ class Chip:
         self.error = None
         self.watchers = []   # called with pads after each edge (read-only phase)
         self.half = 3        # host SCK half period in chip clocks
+        self.spi_writes = 0  # SPI write frames issued so far
 
     # ------------------------------------------------------------------ plumbing
     def fail(self, message):
@@ -181,6 +184,7 @@ class Chip:
     # ------------------------------------------------------------------ host SPI
     async def spi(self, data, abort_after=None):
         """Full-duplex Mode 0 transfer. MISO is sampled at the end of SCK high."""
+        self.spi_writes += data[0] >> 7
         half = self.half
         self.set_ui(7, 0)
         await self.tick(half)
@@ -279,13 +283,13 @@ class Chip:
                            f"against ProtoCoreISS ({'GL' if GATES else 'RTL'})")
 
 
-async def start(dut):
+async def start(dut, clk_ns=CLK_NS):
     chip = Chip(dut)
     dut.ena.value = 1
     dut.ui_in.value = 1
     dut.uio_in.value = 0
     chip.set_rst(0)
-    Clock(dut.clk, CLK_NS, unit="ns").start(start_high=False)
+    Clock(dut.clk, clk_ns, unit="ns").start(start_high=False)
     cocotb.start_soon(chip._monitor())
     await chip.reset()
     return chip
@@ -339,7 +343,7 @@ def usb_crc(bits, width):
 # ====================================================================== tests
 @cocotb.test(timeout_time=5, timeout_unit="ms")
 async def test_reset_spi_and_imem_readback(dut):
-    rng = random.Random(0x5043)
+    rng = random.Random(0x5044)
     chip = await start(dut)
     # Noise on every input during reset must not leak to any output.
     await chip.reset(cycles=12, noise=True, rng=rng)
@@ -347,8 +351,11 @@ async def test_reset_spi_and_imem_readback(dut):
         await chip.tick()
         assert chip.pads == (0, 0, 0)
 
-    assert await chip.read(G["VERSION"]) == 0x5043
-    assert await chip.read(G["CAPABILITY"]) == (isa.IMEM_DEPTH // 16) << 12 | isa.NUM_ENGINES << 8 | 1
+    assert await chip.read(G["VERSION"]) == 0x5044 == isa.VERSION
+    assert await chip.read(G["CAPABILITY"]) == 0x24FF == isa.CAPABILITY
+    assert await chip.read(G["SYS_CFG"]) == 0x8, "imem_bcast resets to 1, SRAM off"
+    assert await chip.read(G["EVT_REG"]) == 0
+    assert await chip.read(reg(0, "BTU_CFG2")) == 0x100
     assert await chip.read(G["STATUS"]) == 0xf0f0, "all FIFOs empty after reset"
     assert await chip.read(G["CTRL"]) == 0
     assert await chip.read(G["IRQ_REG"]) == 0
@@ -359,14 +366,22 @@ async def test_reset_spi_and_imem_readback(dut):
     # Register write/readback including reserved-bit masking.
     for addr, value, expect in ((G["OD_MASK"], 0xa55a, 0xa55a), (G["PIN_OWNER_LO"], 0x1234, 0x1234),
                                 (G["PIN_OWNER_HI"], 0xffff, 0x3fff), (reg(2, "CLKDIV"), 0x8123, 0x8123),
-                                (reg(1, "EXECCTRL"), 0xcfff, 0xc7df), (reg(3, "PINCTRL"), 0xbeef, 0xbeef),
-                                (reg(0, "BTU_CFG"), 0xffff, 0x3fff), (reg(3, "CRC_POLY"), 0x8005, 0x8005)):
+                                (reg(1, "EXECCTRL"), 0xcfff, 0xcfff), (reg(3, "PINCTRL"), 0xbeef, 0xbeef),
+                                (reg(0, "BTU_CFG"), 0xffff, 0x3fff), (reg(3, "CRC_POLY"), 0x8005, 0x8005),
+                                (reg(2, "SHIFTCTRL"), 0xffff, 0x3ff), (reg(2, "CLKFRAC"), 0xa55a, 0xa55a),
+                                (reg(1, "BTU_CFG2"), 0xffff, 0xfff), (reg(0, "SYNC_CFG"), 0xff80, 0xff80),
+                                (reg(3, "CRC_RES"), 0x800d, 0x800d), (G["EVT_REG"], 0x00f0, 0x000f)):
         await chip.write(addr, value)
         assert await chip.read(addr) == expect, f"reg {addr:#x}"
     await chip.write(G["OD_MASK"], 0)
     await chip.write(G["PIN_OWNER_LO"], 0)
+    await chip.write(G["EVT_REG"], 0x000f)
+    await chip.write(reg(1, "BTU_CFG2"), 0x100)
+    await chip.write(reg(2, "SHIFTCTRL"), 0)
+    await chip.write(reg(2, "CLKFRAC"), 0)
+    await chip.write(reg(0, "SYNC_CFG"), 0)
 
-    # One continuous 64-word burst fills IMEM; the pointer wraps back to 0.
+    # One continuous burst fills IMEM; the pointer wraps back to 0.
     words = [rng.randrange(65536) for _ in range(isa.IMEM_DEPTH)]
     await chip.write(G["IMEM_ADDR"], 0)
     await chip.burst(G["IMEM_DATA"], words)
@@ -396,13 +411,14 @@ async def test_reset_spi_and_imem_readback(dut):
         got = [await chip.get(3) for _ in range(5)]
         assert got == [0, 0x55, 0xff, 0x81, None], got
         await chip.enable(3, run=False)
-        for i in range(4):
+        for i in range(isa.FIFO_DEPTH):
             assert await chip.put(3, i)
         assert not await chip.put(3, 99), "STATUS reports the TX FIFO full"
         await chip.write(reg(3, "TX_FIFO"), 99)  # raw write past STATUS: must be dropped
-        assert await chip.read(reg(3, "TX_FIFO")) == 4 << 8
+        assert await chip.read(reg(3, "TX_FIFO")) == isa.FIFO_DEPTH << 8
         await chip.enable(3)
-        assert [await chip.get(3) for _ in range(5)] == [0, 1, 2, 3, None], "overflow byte dropped"
+        got = [await chip.get(3) for _ in range(isa.FIFO_DEPTH + 1)]
+        assert got == list(range(isa.FIFO_DEPTH)) + [None], "overflow byte dropped"
 
     await echo_roundtrip()
 
@@ -418,6 +434,8 @@ async def test_reset_spi_and_imem_readback(dut):
     assert await chip.read(G["OD_MASK"]) == 0
     assert await chip.read(G["STATUS"]) == 0xf0f0
     assert await chip.read(G["IMEM_ADDR"]) == 0
+    assert await chip.read(G["SYS_CFG"]) == 0x8
+    assert await chip.read(reg(1, "EXECCTRL")) == 31 << 6, "wrap_top resets to 31"
     assert await chip.read(reg(3, "TX_FIFO")) == 0
     # IMEM is not reset (area); its contents survive.
     for pc in (1, 2, 15, 26, 30):
@@ -1033,14 +1051,24 @@ async def test_lockstep_random_differential(dut):
                                  (rng.random() < 0.05) << 12)
             elif r < 0.92:
                 name = rng.choice(("CLKDIV", "EXECCTRL", "PINCTRL", "BTU_CFG", "CRC_POLY",
-                                   "CRC_INIT"))
+                                   "CRC_INIT", "CRC_RES", "SHIFTCTRL", "CLKFRAC", "BTU_CFG2",
+                                   "SYNC_CFG"))
                 value = rng.randrange(65536)
                 if name == "CLKDIV":
                     value = value & 0xf000 | rng.choice((0, 1, 2, 3))
+                if name == "CLKFRAC":
+                    value &= 0x03ff  # rs_phase must stay <= CLKDIV
                 await chip.write(reg(sm, name), value)
-            elif r < 0.95:
+            elif r < 0.935:
                 await chip.write(rng.choice((G["OD_MASK"], G["PIN_OWNER_LO"], G["PIN_OWNER_HI"])),
                                  rng.randrange(65536))
+            elif r < 0.95:
+                # v2: event flags (engines WAIT/IRQ on flags 4..7) and pair mode.
+                # imem_bcast stays 1 so every bank keeps a fully written image.
+                if rng.random() < 0.5:
+                    await chip.write(G["EVT_REG"], rng.randrange(256))
+                else:
+                    await chip.write(G["SYS_CFG"], 0x8 | rng.randrange(4) << 1)
             elif r < 0.975:
                 await chip.write(G["IMEM_ADDR"], rng.randrange(isa.IMEM_DEPTH))
                 await chip.write(G["IMEM_DATA"], random_instruction(rng, 0, isa.IMEM_DEPTH - 1))
@@ -1050,11 +1078,19 @@ async def test_lockstep_random_differential(dut):
 
     for n in range(SOAK_PROGRAMS):
         chip.half = 2  # minimum legal SCK phase keeps setup short (matters at gate level)
+        await chip.write(G["SYS_CFG"], 0x8)
         await chip.write(G["IMEM_ADDR"], 0)
         await chip.burst(G["IMEM_DATA"], random_image(rng))  # engines may still be running
         engines, globals_ = random_config(rng)
         for k, config in enumerate(engines):
             await chip.configure(k, **config)
+            # v2 per-engine features: background autopush/autopull, fractional divider,
+            # DPLL window / both-edge resync, BTU v2 options, wrap exits
+            await chip.write(reg(k, "SHIFTCTRL"), rng.randrange(1024) if rng.random() < 0.6 else 0)
+            await chip.write(reg(k, "CLKFRAC"), rng.randrange(256) if rng.random() < 0.5 else 0)
+            await chip.write(reg(k, "BTU_CFG2"), rng.randrange(4096) if rng.random() < 0.6 else 0x100)
+            await chip.write(reg(k, "SYNC_CFG"), rng.randrange(65536))
+            await chip.write(reg(k, "CRC_RES"), rng.randrange(65536))
         for name, value in globals_.items():
             await chip.write(G[name], value)
         await chip.write(G["CTRL"], 0xff)
@@ -1081,3 +1117,823 @@ async def test_lockstep_random_differential(dut):
     assert covered >= (4 if GATES else 14), "random programs barely exercised the pads"
     dut._log.info(f"lockstep: {SOAK_PROGRAMS} random programs, {soak} cycles of random "
                   f"execution, {chip.compared} total cycles identical to ProtoCoreISS")
+
+
+# ---------------------------------------------------------------------- v2 memory subsystem
+def le_words(data):
+    data = bytes(data) + (b"\0" if len(data) % 2 else b"")
+    return [data[i] | data[i + 1] << 8 for i in range(0, len(data), 2)]
+
+
+def le_bytes(words, n):
+    return [b for w in words for b in (w & 255, w >> 8)][:n]
+
+
+def rle_decode(words):
+    """Independent decoder of the analyzer's RLE words: [(value, ticks since the
+    previous value)]; the first value's delta is unknown (None)."""
+    out, ext = [], 0
+    for w in words:
+        if w >> 15:
+            ext += (w & 0x7fff) << 7
+        else:
+            out.append(((w >> 7) & 0xff, ext + (w & 0x7f) if out else None))
+            ext = 0
+    return out
+
+
+async def sram_write(chip, addr, words):
+    await chip.write(G["SRAM_ADDR"], addr)
+    await chip.burst(G["SRAM_DATA"], words)
+
+
+async def sram_read(chip, addr, n):
+    """One burst-read frame of n words. The frame also captures the word after
+    the last one (read-ahead, never side-effected): callers keep it initialized."""
+    await chip.write(G["SRAM_ADDR"], addr)
+    rx = await chip.spi([G["SRAM_DATA"]] + [0] * (2 * n))
+    return [rx[1 + 2 * i] << 8 | rx[2 + 2 * i] for i in range(n)]
+
+
+async def dma_wait(chip, cur_reg, limit=400):
+    for _ in range(limit):
+        cur = await chip.read(cur_reg)
+        if cur >> 13 & 1:
+            return cur
+    raise AssertionError(f"DMA at {cur_reg:#x} never finished (CUR={cur:#06x})")
+
+
+def asm_words(src, size=32, fill="JMP 0"):
+    words = assemble(src).words
+    return words + [assemble(fill).words[0]] * (size - len(words))
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def test_sram_dma_crc32_la(dut):
+    """SRAM banks, mailbox burst reads, DMA + CRC-32 FCS/residue through linked
+    engines, RLE logic analyzer with wrap and EXT words, banked IMEM with a
+    64-word pair-mode program, JMP X!=Y, autopush/autopull, fractional divider
+    and pad release, all in cycle-exact lockstep with ProtoCoreISS."""
+    chip = await start(dut)
+
+    # ---- 1. sram_en = 0 isolates the whole memory subsystem
+    await chip.write(G["SRAM_ADDR"], 0x010)
+    await chip.write(G["SRAM_DATA"], 0x1234)
+    assert await chip.read(G["SRAM_STATUS"]) == 0b1000, "mailbox accesses dropped"
+    await chip.write(G["DMA_A_LEN"], 4)
+    await chip.write(G["DMA_A_CTRL"], 1 << 13 | 1 << 2)
+    await chip.write(G["LA_CTRL"], 1)
+    assert await chip.read(G["DMA_A_CUR"]) == 0, "DMA GO ignored"
+    assert await chip.read(G["LA_STATUS"]) == 0, "LA ARM ignored"
+    await chip.write(G["SRAM_STATUS"], 0xa)
+    assert await chip.read(G["SRAM_STATUS"]) == 0
+
+    # ---- 2. both banks: same addresses, distinct data, burst readback
+    await chip.write(G["SYS_CFG"], 0x9)
+    await sram_write(chip, 0x000, [0] * 128)            # bank 0 words used below (+ read-ahead)
+    await sram_write(chip, 0x100 | 0x20, [0] * 16)
+    pat0 = [0x1234, 0xabcd, 0x0f0f, 0xf00d, 0x8001, 0x7ffe]
+    pat1 = [w ^ 0xffff for w in pat0]
+    await sram_write(chip, 0x020, pat0)
+    await sram_write(chip, 0x120, pat1)
+    assert await chip.read(G["SRAM_ADDR"]) == 0x126
+    assert await sram_read(chip, 0x020, 6) == pat0
+    assert await chip.read(G["SRAM_ADDR"]) == 0x026, "one increment per burst word"
+    assert await sram_read(chip, 0x120, 6) == pat1
+    assert await chip.read(G["SRAM_STATUS"]) == 0, "no busy / underrun / drop"
+
+    # ---- 3. DMA-A TX (+ CRC-32 FCS) -> SM0 echo -> SM1 linked autopull/autopush -> DMA-B RX
+    payload = list(b"ProtoCore v2 DMA")
+    fcs = list(zlib.crc32(bytes(payload)).to_bytes(4, "little"))
+    n = len(payload) + 4
+    await sram_write(chip, 0, le_words(payload))
+    echo = assemble("PULL\nMOV ISR, OSR\nPUSH")
+    fwd = assemble(".origin 3\n.wrap_target\nOUT X, 8\nIN X, 8\n.wrap")
+    await chip.load(echo)
+    await chip.load(fwd)
+    await chip.configure(0, 0, 2)
+    await chip.configure(1, 3, 4, clkdiv=2, tx_src=3)   # pulls SM0's RX FIFO
+    await chip.write(reg(1, "SHIFTCTRL"), 0x3)         # autopush + autopull, threshold 8
+    await chip.write(G["CTRL"], 0x33)
+    await chip.write(G["CRC32_CTRL"], 0x7d)            # attach DMA-A, IEEE, append FCS, init
+    await chip.write(G["DMA_B_BASE"], 64)
+    await chip.write(G["DMA_B_LEN"], n)
+    await chip.write(G["DMA_B_CTRL"], 1 << 13 | 1)     # RX from SM1
+    await chip.write(G["DMA_A_BASE"], 0)
+    await chip.write(G["DMA_A_LEN"], len(payload))
+    await chip.write(G["DMA_A_CTRL"], 1 << 13 | 1 << 2)  # TX to SM0
+    cur_a = await dma_wait(chip, G["DMA_A_CUR"])
+    cur_b = await dma_wait(chip, G["DMA_B_CUR"])
+    assert cur_a & 0x3ff == len(payload) and cur_b & 0x3ff == n and not cur_b >> 14 & 1
+    assert await chip.read(G["EVT_REG"]) == 0b0011, "DMA_A_DONE + DMA_B_DONE, no CRC check yet"
+    got = le_bytes(await sram_read(chip, 32, n // 2), n)
+    assert got == payload + fcs, f"FCS appended in hardware: {got}"
+    # residue pass: frame + FCS back through the chain, CRC-32 checks on DMA-B
+    await chip.write(G["EVT_REG"], 0xf)
+    await chip.write(G["CRC32_CTRL"], 0x5e)            # attach DMA-B, IEEE, init
+    await chip.write(G["DMA_B_BASE"], 128)
+    await chip.write(G["DMA_B_CTRL"], 1 << 13 | 1)
+    await chip.write(G["DMA_A_BASE"], 64)
+    await chip.write(G["DMA_A_LEN"], n)
+    await chip.write(G["DMA_A_CTRL"], 1 << 13 | 1 << 2)
+    await dma_wait(chip, G["DMA_B_CUR"])
+    assert await chip.read(G["EVT_REG"]) == 0b1011, "EVT_CRC32_OK (evt_flags[3])"
+    val = await chip.read(G["CRC32_VAL_HI"]) << 16 | await chip.read(G["CRC32_VAL_LO"])
+    assert val == 0xDEBB20E3, hex(val)
+    assert le_bytes(await sram_read(chip, 64, n // 2), n) == payload + fcs
+    dut._log.info(f"DMA+CRC32: {len(payload)} bytes + FCS {bytes(fcs).hex()} looped through "
+                  f"SM0 -> SM1 (linked) and checked: residue {val:#010x}")
+    await chip.write(G["CTRL"], 0)
+    await chip.write(G["EVT_REG"], 0xf)
+
+    # ---- 4. banked IMEM: pair-mode program in banks 0+1, own programs in banks 2 and 3
+    pair = [assemble(x).words[0] for x in ("SET PINDIRS, 1", "SET Y, 7", "JMP 40")]
+    pair += [assemble("JMP 2").words[0]] * (40 - len(pair))
+    pair += assemble("""
+        .origin 40
+        top:  OUT X, 8 side 1
+              JMP X!=Y, keep side 0
+              SET X, 31
+              SET X_HI, 7
+        keep: IN X, 8
+              JMP top
+    """).words
+    pair += [assemble("JMP 46").words[0]] * (64 - len(pair))
+    bank2 = asm_words("SET PINDIRS, 1\nSET PINS, 1 [5]\nSET PINS, 0 [2]\nSET PINS, 1 [7]\nSET PINS, 0 [3]")
+    bank3 = asm_words("SET PINDIRS, 1\nSET PINS, 1\nSET PINS, 0")
+    await chip.write(G["SYS_CFG"], 0x1)                # imem_bcast = 0, SRAM on
+    await chip.write(G["IMEM_ADDR"], 0)
+    await chip.burst(G["IMEM_DATA"], pair + bank2 + bank3)
+    assert await chip.read(G["IMEM_ADDR"]) == 0, "pointer wraps mod 128"
+    for addr, expect in ((0, pair[0]), (32 + 8, pair[40]), (64 + 1, bank2[1]), (96 + 2, bank3[2])):
+        await chip.write(G["IMEM_ADDR"], addr)
+        assert await chip.read(G["IMEM_DATA"]) == expect, f"IMEM {addr:#x}"
+    await chip.write(G["PIN_OWNER_LO"], 2 << 4 | 3 << 6)  # uio2 = SM2, uio3 = SM3
+    await chip.configure(2, 0, 4, out_base=2)
+    await chip.configure(3, 1, 2, clkdiv=2, out_base=3)
+    await chip.write(reg(3, "CLKFRAC"), 0x80)          # 2.5 clocks per tick on average
+
+    # ---- 5. RLE logic analyzer on bank 1: live pins, ring wrap, EXT words, flag trigger
+    history = []          # registered pad state uio_eff, one entry per clock
+    last_uio = [chip.uio]
+
+    def record(pads):
+        _, out, oe = pads
+        history.append(((oe & out) | (~oe & last_uio[0])) & 0xff)
+        last_uio[0] = chip.uio
+    await chip.write(G["LA_PRESC"], 0)
+    await chip.write(G["LA_POST"], 0xff00 | 48)
+    await chip.write(G["LA_CTRL"], 1 | 2 << 5 | 1 << 7)  # ARM, trigger on flags[1]
+    chip.watchers.append(record)
+    assert (await chip.read(G["LA_STATUS"])) >> 15, "armed"
+    assert await chip.read(G["SRAM_STATUS"]) & 4, "bank 1 locked to the analyzer"
+    await chip.write(G["CTRL"], 0x44)                  # SM2 pattern generator
+    await chip.write(G["IMEM_ADDR"], 64 + 1)
+    assert await chip.read(G["IMEM_DATA"]) == 0, "bank 2 reads 0 while SM2 runs"
+    await chip.tick(2400)                              # > 256 words: the ring wraps
+    await chip.write(G["CTRL"], 0)                     # stop: uio2 released
+    await chip.tick(400)                               # idle >= 128 ticks: EXT word
+    chip.set_uio(0xf0, 0x50)
+    await chip.tick(150)
+    chip.set_uio(0xf0, 0xa0)
+    await chip.tick(20)
+    await chip.write(G["IRQ_REG"], 1 << 13)            # W1S flags[1]: trigger
+    await chip.write(G["CTRL"], 0x04)                  # post-trigger words from SM2
+    for _ in range(50):
+        status = await chip.read(G["LA_STATUS"])
+        if status >> 13 & 1:
+            break
+    chip.watchers.remove(record)
+    assert status >> 11 & 0x1f == 0b01110, f"triggered, done, wrapped, disarmed, no overflow: {status:#06x}"
+    assert await chip.read(G["EVT_REG"]) & 4, "LA_DONE"
+    await chip.write(G["CTRL"], 0)
+    await chip.write(G["IRQ_REG"], 0x000f)
+    chip.half = 2
+    ring = await sram_read(chip, 0x100, 256)
+    chip.half = 3
+    wptr = status & 0xff
+    words = ring[wptr:] + ring[:wptr]
+    runs = rle_decode(words)
+    assert any(w >> 15 for w in words), "EXT words for the idle gap"
+    # independent run-length encoding of the recorded pad history
+    rec = []
+    for v in history:
+        if rec and rec[-1][0] == v:
+            rec[-1][1] += 1
+        else:
+            rec.append([v, 1])
+    vals = [v for v, _ in runs]
+    match = None
+    for j in range(len(rec) - len(runs) + 1):
+        if all(rec[j + i][0] == vals[i] for i in range(len(runs))) and \
+                all(rec[j + i - 1][1] == runs[i][1] for i in range(1, len(runs))):
+            match = j
+            break
+    assert match is not None, f"LA runs not found in the pin history: {runs[:8]}..."
+    assert 0x50 in vals and 0xa0 in vals
+    dut._log.info(f"LA: {len(runs)} value changes edge-for-edge identical to the pins, "
+                  f"{sum(w >> 15 for w in words)} EXT word(s), wptr={wptr}")
+
+    # ---- 6. 64-word pair-mode program: JMP X!=Y in bank 1, autopush/autopull
+    await chip.write(G["SYS_CFG"], 0x3)                # pair01 (+ SRAM on)
+    await chip.configure(0, 0, 63)
+    await chip.write(reg(0, "SHIFTCTRL"), 0x3)
+    await chip.write(G["CTRL"], 0x33)                  # SM1 is held: banks 0+1 belong to SM0
+    await chip.burst(reg(0, "TX_FIFO"), [3, 7, 0x55, 7, 0xaa])
+    await chip.tick(40)
+    got = [await chip.get(0) for _ in range(6)]
+    assert got == [3, 0xff, 0x55, 0xff, 0xaa, None], got
+    state = await chip.read(reg(0, "PC_STATE"))
+    assert state >> 8 == 40 and state & 255 == 0xaa, f"waiting in bank 1 at pc 40: {state:#06x}"
+    assert await chip.read(reg(1, "PC_STATE")) == 3 << 8, "held SM1 stays at its restart pc (wrap_bot 3)"
+    assert await chip.read(G["CTRL"]) == 3
+    await chip.write(G["CTRL"], 0)
+
+    # ---- 7. fractional divider on SM3 and pad release on stop / restart
+    await chip.write(G["CTRL"], 0x08)                  # SM3 has never run: starts at pc 0
+    await chip.wait_for(lambda p: p[2] & 8, 50, "SM3 pad driven")
+    edges, prev = [], chip.pads[1] >> 3 & 1
+    while len(edges) < 41:
+        await chip.tick()
+        if chip.pads[1] >> 3 & 1 != prev:
+            prev = chip.pads[1] >> 3 & 1
+            edges.append(chip.cycle)
+    span = edges[40] - edges[0]
+    assert span in (99, 100, 101), f"40 ticks took {span} clocks (2.5 expected per tick)"
+    await chip.write(G["CTRL"], 0)
+    await chip.tick(2)
+    assert chip.pads[2] & 8 == 0, "stopped engine releases its pad"
+    await chip.write(G["CTRL"], 0x8)
+    await chip.tick(2)
+    assert chip.pads[2] & 8, "sm_oe kept across stop/run"
+    await chip.write(G["CTRL"], 0x88)                  # restart clears sm_oe (pc -> wrap_bot = 1)
+    seen = set()
+    for _ in range(40):
+        await chip.tick()
+        assert chip.pads[2] & 8 == 0, "restart released the pad"
+        seen.add(chip.pads[1] >> 3 & 1)
+    assert seen == {0, 1}, "engine keeps running with its pad released"
+    await chip.write(G["CTRL"], 0)
+    await chip.finish("sram/dma/crc32/la/pair")
+
+
+# ---------------------------------------------------------------------- stage B2: LS USB device
+USB_J, USB_K, USB_SE0 = 0b01, 0b10, 0b00   # uio0 = D-, uio1 = D+ (J: D- high, K: D+ high)
+USB_CLK_NS = 25                            # 40 MHz chip clock
+USB_BIT = 40e6 / 1.5e6                     # 26.667 clocks per low-speed bit
+USB_TIMEOUT = 16 * USB_BIT                 # host turnaround timeout
+
+
+def usb_line(bits):
+    """Independent LS transmitter: SYNC + bits -> NRZI line states with bit stuffing + EOP."""
+    out, level, ones = [], USB_J, 0
+    for b in lsb(0x80) + bits:
+        if not b:
+            level ^= 3
+        out.append(level)
+        ones = ones + 1 if b else 0
+        if ones == 6:
+            level ^= 3
+            out.append(level)
+            ones = 0
+    return out + [USB_SE0, USB_SE0, USB_J]
+
+
+def usb_unline(cells):
+    """Independent LS receiver: line states (from the first SYNC K up to the EOP) -> bits
+    after SYNC, stuffed-bit count, and whether the last line bit was a stuffed bit."""
+    bits, prev, ones, stuffed, last_stuff = [], USB_J, 0, 0, False
+    for lv in cells:
+        assert lv in (USB_J, USB_K), "SE0 inside a packet"
+        b = int(lv == prev)
+        prev = lv
+        if ones == 6:
+            assert b == 0, "bit stuffing violated"
+            ones, stuffed, last_stuff = 0, stuffed + 1, True
+            continue
+        last_stuff = False
+        bits.append(b)
+        ones = ones + 1 if b else 0
+    assert bits[:8] == lsb(0x80), f"bad SYNC {bits[:8]}"
+    return bits[8:], stuffed, last_stuff
+
+
+def usb_token(pid, addr, ep=0, bad_crc=False):
+    body = lsb(addr, 7) + lsb(ep, 4)
+    crc = usb_crc(body, 5)
+    if bad_crc:
+        crc[2] ^= 1
+    return lsb(pid) + body + crc
+
+
+def usb_data(pid, payload, bad_crc=False):
+    body = [b for x in payload for b in lsb(x)]
+    crc = usb_crc(body, 16)
+    if bad_crc:
+        crc[9] ^= 1
+    return lsb(pid) + body + crc
+
+
+class UsbHost:
+    """Pin-level LS USB host + bus: drives uio[1:0] when it transmits, otherwise the pads
+    follow the device's drivers, otherwise the D- pull-up (J). Every clock is checked for
+    contention and for a half-driven pair."""
+
+    def __init__(self, chip):
+        self.chip = chip
+        self.sched = {}      # cycle -> host line state
+        self.trace = {}      # cycle -> (device drives, bus line state)
+        self.turnaround = []
+        self.zlp_turnaround = []
+        chip.watchers.append(self._bus)
+        chip.set_uio(3, USB_J)
+
+    def _bus(self, pads):
+        oe, out = pads[2] & 3, pads[1] & 3
+        assert oe in (0, 3), f"D+/D- half driven: uio_oe={pads[2]:02x}"
+        assert pads[2] & 0xFC == 0, "no other uio pad is driven"
+        nxt = self.chip.cycle + 1
+        host = self.sched.pop(nxt, None)
+        if host is not None:
+            assert oe == 0, "bus contention: host and device drive together"
+        level = host if host is not None else (out if oe else USB_J)
+        self.trace[nxt] = (oe == 3, level)
+        self.chip.set_uio(3, level)
+
+    async def send(self, bits=None, levels=None, period=USB_BIT, gap=80):
+        """Transmit one packet; returns the cycle of its SE0 -> J transition."""
+        levels = levels or usb_line(bits)
+        t0 = self.chip.cycle + gap
+        for i, lv in enumerate(levels):
+            for c in range(round(t0 + i * period), round(t0 + (i + 1) * period)):
+                self.sched[c] = lv
+        while self.sched:
+            await self.chip.tick()
+        return round(t0 + (len(levels) - 1) * period)
+
+    async def reply(self, j):
+        """The device's answer to the packet whose EOP returned to J at cycle j:
+        (turnaround clocks, bits, stuffed count, stuffed bit before EOP), or None."""
+        c = self.chip
+        while c.cycle < j + USB_TIMEOUT and not self.trace.get(c.cycle, (0,))[0]:
+            await c.tick()
+        if not self.trace.get(c.cycle, (0,))[0]:
+            return None
+        while self.trace.get(c.cycle, (1,))[0]:
+            await c.tick()
+        await c.tick()
+        seg = [self.trace[n] for n in range(j, c.cycle)]
+        k0 = next(i for i, (d, lv) in enumerate(seg) if d and lv == USB_K)
+        assert all(lv == USB_J for _, lv in seg[:k0]), "idle J until the reply's first K"
+        cells, i = [], k0
+        while i < len(seg) and seg[i][0]:
+            n = 1
+            while i + n < len(seg) and seg[i + n] == seg[i]:
+                n += 1
+            last = i + n >= len(seg) or not seg[i + n][0]
+            if last and seg[i][1] == USB_J:
+                assert n >= USB_BIT - 2, "EOP J lasts a bit time before release"
+                cells.append(USB_J)
+            else:
+                k = round(n / USB_BIT)
+                assert k >= 1 and abs(n - k * USB_BIT) <= 1.5, \
+                    f"line state held {n} clocks: not {k} bit times at 1.5 Mb/s"
+                cells += [seg[i][1]] * k
+            i += n
+        eop = cells.index(USB_SE0)
+        assert cells[eop:] == [USB_SE0, USB_SE0, USB_J], f"EOP = SE0 SE0 J: {cells[eop:]}"
+        bits, stuffed, last_stuff = usb_unline(cells[:eop])
+        self.turnaround.append(k0)
+        return k0, bits, stuffed, last_stuff
+
+    async def transact(self, packets, period=USB_BIT):
+        """Send host packets back to back with the minimum inter-packet delay (2 bit times
+        from SE0 -> J to the next SYNC); return the reply to the last."""
+        j = None
+        for bits in packets:
+            j = await self.send(bits, period=period, gap=round(USB_BIT) if j else 80)
+        return await self.reply(j)
+
+
+def usb_pid(reply):
+    return bits_value(reply[1][:8])
+
+
+def usb_payload(reply):
+    """Check the CRC16 of a DATA reply with the independent CRC and return its bytes."""
+    bits = reply[1][8:]
+    assert len(bits) >= 16 and len(bits) % 8 == 0, f"{len(bits)} data bits"
+    body, crc = bits[:-16], bits[-16:]
+    assert crc == usb_crc(body, 16), "CRC16"
+    return [bits_value(body[i:i + 8]) for i in range(0, len(body), 8)]
+
+
+async def usb_run(chip, plan):
+    for op, addr, value in plan:
+        if op == "w":
+            await chip.write(addr, value)
+        else:
+            await chip.burst(addr, value)
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def test_usb_ls_device_enumeration(dut):
+    """Low-speed USB device enumeration through the uio[1:0] pads at 40 MHz, in cycle-exact
+    lockstep with ProtoCoreISS. The SIE (firmware/usb_ls_device.pasm) answers every packet
+    on its own; this coroutine only plays the RP2350 (SPI) between transfers, exactly as
+    tools/rp2350_driver.UsbLsDevice does."""
+    chip = await start(dut, clk_ns=USB_CLK_NS)
+    host = UsbHost(chip)
+    progs = assemble_programs(FIRMWARE / "usb_ls_device.pasm")
+    descriptor = [0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x08,   # bcdUSB 1.10, EP0 8 bytes
+                  0xC0, 0x16, 0xD9, 0x05, 0x00, 0x01, 0x01, 0x02,   # VID 0x16C0, PID 0x05D9
+                  0x00, 0x01]                                       # 1 configuration
+    get_desc = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]
+    G_ = isa.GLOBAL_REGS
+
+    # ---- RP2350 bring-up: SRAM (both banks defined), firmware, descriptor, reset watch
+    await chip.write(G_["SYS_CFG"], 0x9)
+    chip.half = 2
+    await sram_write(chip, 0x000, [0] * 256)
+    await sram_write(chip, 0x100, [0] * 256)
+    await sram_write(chip, 0x000, le_words(descriptor))
+    chip.half = 3
+    await usb_run(chip, usbdrv.usb_start_plan(progs))
+    await usb_run(chip, usbdrv.usb_reset_watch_plan())
+    ring = [0]
+
+    async def next_setup():
+        cur = await chip.read(G_["DMA_B_CUR"]) & 0x3FF
+        assert cur - ring[0] == usbdrv.USB_RING_MSG, f"one SETUP message in the ring ({cur})"
+        start_ = usbdrv.USB_RING_BASE + ring[0]
+        words = await sram_read(chip, start_ // 2, usbdrv.USB_RING_MSG // 2)
+        ring[0] += usbdrv.USB_RING_MSG
+        return usbdrv.usb_parse_setup(le_bytes(words, usbdrv.USB_RING_MSG))
+
+    async def se0_watch():
+        """Driver side of the bus-reset watch: SE0 length in clocks, or None."""
+        st = await chip.read(G_["LA_STATUS"])
+        if not st >> 13 & 1:
+            return None
+        words = await sram_read(chip, 0x100 | ((st & 255) - usbdrv.USB_RESET_POST) & 0x1FF,
+                                usbdrv.USB_RESET_POST)
+        await usb_run(chip, usbdrv.usb_reset_watch_plan())
+        return usbdrv.usb_se0_clocks(words)
+
+    async def no_reply(packets, what):
+        assert await host.transact(packets) is None, f"{what}: the device must stay silent"
+
+    # ---- 1. keep-alive EOP (SE0 without SYNC) is ignored; bus reset is recognized
+    await host.send(levels=[USB_SE0, USB_SE0, USB_J])
+    await host.send(levels=[USB_K, USB_J])       # any later edge completes the capture
+    await chip.tick(200)
+    se0 = await se0_watch()
+    assert se0 is not None and se0 < usbdrv.USB_RESET_CLOCKS, f"keep-alive SE0 {se0}"
+    assert await chip.read(G_["DMA_B_CUR"]) & 0x3FF == 0, "no false packet reception"
+    reset_se0 = round(10e-6 * 40e6)              # 10 us
+    await host.send(levels=[USB_SE0] * round(reset_se0 / USB_BIT) + [USB_J])
+    await chip.tick(100)
+    se0 = await se0_watch()
+    assert se0 is not None and se0 > usbdrv.USB_RESET_CLOCKS, f"bus reset SE0 {se0}"
+    await usb_run(chip, usbdrv.usb_abort_plan() + usbdrv.usb_address_plan(0))
+    dut._log.info(f"USB: keep-alive SE0 ignored; bus reset SE0 >= {se0} clocks "
+                  f"({se0 / 40:.2f} us > 2.5 us) -> address 0")
+
+    # ---- 2+3. SETUP GET_DESCRIPTOR(Device) at -1.5 %, +1.5 % and nominal host clocks
+    for drift in (-0.015, 0.015, -0.02, 0.02, 0.0):
+        r = await host.transact([usb_token(0x2D, 0), usb_data(0xC3, get_desc)],
+                                period=USB_BIT * (1 + drift))
+        assert r is not None and usb_pid(r) == 0xD2 and len(r[1]) == 8, f"ACK at {drift:+.1%}"
+        req = await next_setup()
+        assert req == {"bmRequestType": 0x80, "bRequest": 6, "wValue": 0x100, "wIndex": 0,
+                       "wLength": 18}, req
+        dut._log.info(f"USB host clock {drift:+.1%}: SETUP decoded and ACKed after {r[0]} "
+                      f"clocks ({r[0] / (USB_BIT * (1 + drift)):.2f} host bit times)")
+
+    # ---- 4+5. IN data stage: 8 + 8 + 2 bytes, DATA1/DATA0/DATA1, one lost ACK replayed
+    await usb_run(chip, usbdrv.usb_in_plan(0, len(descriptor)))
+    in_token = usb_token(0x69, 0)
+    got, pids = [], []
+    for n in range(3):
+        r = await host.transact([in_token])
+        assert r is not None, f"IN {n}: no data"
+        pids.append(usb_pid(r))
+        chunk = usb_payload(r)
+        if n == 1:
+            assert r[3], "six 1s at the end of the CRC: stuffed bit right before EOP"
+            writes = chip.spi_writes
+            replay = await host.transact([in_token])       # our ACK was "lost"
+            assert replay[1:] == r[1:], "exact same chunk, PID and CRC retransmitted"
+            assert chip.spi_writes == writes, "replay needed zero host SPI writes"
+            dut._log.info(f"USB lost ACK: chunk 1 retransmitted bit-identically "
+                          f"({len(r[1])} bits, {r[2]} stuffed) with 0 SPI writes")
+        got += chunk
+        await host.send(lsb(0xD2), gap=round(USB_BIT))                 # host ACK
+    assert pids == [0x4B, 0xC3, 0x4B], [hex(p) for p in pids]
+    assert got == descriptor, f"descriptor over the wire: {got}"
+
+    # ---- 6. status stage: OUT + zero-length DATA1 -> ACK
+    r = await host.transact([usb_token(0xE1, 0), usb_data(0x4B, [])])
+    assert r is not None and usb_pid(r) == 0xD2, "status-stage ACK"
+
+    # ---- 6. SET_ADDRESS(5): switch only after the status-stage ACK
+    r = await host.transact([usb_token(0x2D, 0), usb_data(0xC3, [0x00, 0x05, 5, 0, 0, 0, 0, 0])])
+    assert usb_pid(r) == 0xD2
+    await usb_run(chip, usbdrv.usb_abort_plan())
+    req = await next_setup()
+    assert (req["bRequest"], req["wValue"]) == (5, 5)
+    r = await host.transact([in_token])
+    assert usb_pid(r) == 0x5A and len(r[1]) == 8, "NAK while the host prepares the status stage"
+    await usb_run(chip, usbdrv.usb_in_plan(0, 0, status=True))
+    r = await host.transact([in_token])
+    assert usb_pid(r) == 0x4B and usb_payload(r) == [], "status ZLP DATA1"
+    host.zlp_turnaround.append(r[0])
+    assert not await chip.read(G_["EVT_REG"]) & usbdrv.usb_flag_hack(), "ACK lost: no switch"
+    r = await host.transact([in_token])
+    assert usb_pid(r) == 0x4B and usb_payload(r) == [], "address 0 still answers (replay)"
+    await host.send(lsb(0xD2), gap=round(USB_BIT))
+    await chip.tick(20)
+    assert await chip.read(G_["EVT_REG"]) & usbdrv.usb_flag_hack(), "status ACK seen"
+    await usb_run(chip, usbdrv.usb_abort_plan() + usbdrv.usb_address_plan(5))
+    await no_reply([in_token], "IN to the old address 0")
+    in5 = usb_token(0x69, 5)
+    r = await host.transact([in5])
+    assert usb_pid(r) == 0x5A, "address 5 answers (NAK: nothing armed)"
+
+    # ---- 7. SET_CONFIGURATION(1) at address 5
+    set_cfg = [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+    r = await host.transact([usb_token(0x2D, 5), usb_data(0xC3, set_cfg)])
+    assert usb_pid(r) == 0xD2
+    await usb_run(chip, usbdrv.usb_abort_plan())
+    req = await next_setup()
+    assert (req["bRequest"], req["wValue"]) == (9, 1)
+    await usb_run(chip, usbdrv.usb_in_plan(0, 0, status=True))
+    r = await host.transact([in5])
+    assert usb_pid(r) == 0x4B and usb_payload(r) == []
+    host.zlp_turnaround.append(r[0])
+    await host.send(lsb(0xD2), gap=round(USB_BIT))
+    await usb_run(chip, usbdrv.usb_abort_plan())
+
+    # ---- 8. negative cases: none may be ACKed (or answered at all)
+    bad_pid = usb_token(0x2D, 5)
+    bad_pid[:8] = lsb(0x2C)                                   # check field != ~type
+    await no_reply([bad_pid, usb_data(0xC3, set_cfg)], "bad PID complement")
+    await no_reply([usb_token(0x2D, 5, bad_crc=True), usb_data(0xC3, set_cfg)], "bad CRC5")
+    await no_reply([usb_token(0x2D, 5), usb_data(0xC3, set_cfg, bad_crc=True)], "bad CRC16")
+    await no_reply([usb_token(0x2D, 7), usb_data(0xC3, set_cfg)], "address 7 (we are 5)")
+    await no_reply([usb_token(0x69, 7)], "IN to address 7")
+    r = await host.transact([usb_token(0x2D, 5), usb_data(0xC3, set_cfg)])
+    assert usb_pid(r) == 0xD2, "a good SETUP right after the bad ones is still ACKed"
+    await usb_run(chip, usbdrv.usb_abort_plan())
+    # the bad-CRC16 request was forwarded (the token was fine) but the host's own CRC16
+    # check rejects it, exactly like the SIE did; the good one follows it
+    assert await chip.read(G_["DMA_B_CUR"]) & 0x3FF == ring[0] + 2 * usbdrv.USB_RING_MSG
+    raw = le_bytes(await sram_read(chip, (usbdrv.USB_RING_BASE + ring[0]) // 2, 10), 20)
+    assert usbdrv.usb_parse_setup(raw[:10]) is None
+    assert usbdrv.usb_parse_setup(raw[10:])["bRequest"] == 9
+    ring[0] += 2 * usbdrv.USB_RING_MSG
+
+    # ---- 1 again. bus reset brings the device back to address 0 (toggle/state re-init)
+    se0 = await se0_watch()          # the driver's last poll: an ordinary EOP, re-armed
+    assert se0 is not None and se0 < usbdrv.USB_RESET_CLOCKS
+    await host.send(levels=[USB_SE0] * round(reset_se0 / USB_BIT) + [USB_J])
+    await chip.tick(100)
+    se0 = await se0_watch()
+    assert se0 > usbdrv.USB_RESET_CLOCKS
+    await usb_run(chip, usbdrv.usb_abort_plan() + usbdrv.usb_address_plan(0))
+    await no_reply([in5], "IN to address 5 after bus reset")
+    r = await host.transact([usb_token(0x2D, 0), usb_data(0xC3, get_desc)])
+    assert usb_pid(r) == 0xD2, "default address 0 after reset"
+
+    t = host.turnaround
+    dut._log.info(f"USB turnaround (SE0->J to first K at the pads): min {min(t)} clocks "
+                  f"({min(t) / USB_BIT:.2f} bit times, {min(t) * USB_CLK_NS} ns), max {max(t)} "
+                  f"clocks ({max(t) / USB_BIT:.2f} bit times, {max(t) * USB_CLK_NS} ns) over "
+                  f"{len(t)} replies")
+    assert 2 * USB_BIT <= min(t) and max(t) <= 6.5 * USB_BIT
+    await chip.finish("usb ls device")
+
+
+# ---------------------------------------------------------------------- stage B3: 10BASE-T
+ETH_CLK_NS = 25                            # 40 MHz chip clock: 4 clocks per 10 Mb/s bit
+ETH_TD, ETH_RD = 1 << usbdrv.ETH_TD, 1 << usbdrv.ETH_RD
+ETH_MAC = bytes.fromhex("020000c0ffee")
+ETH_IP = bytes([10, 0, 0, 2])
+PEER_MAC = bytes.fromhex("02000000beef")
+PEER_IP = bytes([10, 0, 0, 1])
+ETH_NLP = 600                              # short link-pulse period for the test (15 us)
+
+
+def eth_wire_levels(octets, phase=0.0, jitter_ns=0.0, ppm=0.0, rng=None):
+    """Independent 10BASE-T transmitter model: preamble/SFD/frame octets -> one RD level per
+    chip clock. Half bit k starts at t = phase + 2k (1 + ppm 1e-6) + U(-jitter, +jitter)
+    clocks; an input can only change on a falling clock edge, so each edge is applied at
+    the first falling edge at or after its time. IEEE: a 1 is low then high. TP_IDL:
+    high for 300 ns after the last bit, then idle (low)."""
+    halves = [lv for byte in octets for n in range(8)
+              for lv in (1 - (byte >> n & 1), byte >> n & 1)] + [1] * 6 + [0]
+    edges = []
+    for k, lv in enumerate(halves):
+        t = phase + 2 * k * (1 + ppm * 1e-6)
+        if jitter_ns:
+            t += rng.uniform(-jitter_ns, jitter_ns) / ETH_CLK_NS
+        edges.append((max(0, -(-t // 1)), lv))
+    levels, cur, j = [], 0, 0
+    for c in range(int(edges[-1][0]) + 2):
+        while j < len(edges) and edges[j][0] <= c:
+            cur = edges[j][1]
+            j += 1
+        levels.append(cur)
+    return levels
+
+
+def eth_decode_td(trace):
+    """Independent Manchester receiver for the TD pad trace (None = driver released):
+    checks exact 2-clock half bits with a mid-bit transition in every bit and no gap,
+    returns (octets, TP_IDL clocks)."""
+    start = next(i for i in range(1, len(trace)) if trace[i] is not None and trace[i - 1] is None
+                 and trace[i:i + 4] != [1, 1, 1, 1])
+    seg = trace[start:]
+    seg = seg[:seg.index(None)]
+    bits, n = [], 0
+    while n + 4 <= len(seg) and seg[n] == seg[n + 1] != seg[n + 2] == seg[n + 3]:
+        bits.append(seg[n + 2])
+        n += 4
+    tail = seg[n:]
+    assert set(tail) == {1}, f"after the last bit: only the TP_IDL high, got {tail}"
+    assert len(bits) % 8 == 0, f"{len(bits)} bits: not whole octets (a gap or a bad half bit)"
+    return bytes(bits_value(bits[i:i + 8]) for i in range(0, len(bits), 8)), len(tail) + \
+        (2 if bits[-1] else 0)
+
+
+class EthLink:
+    """Link partner on the pins: drives RD (uio1) from a schedule and records TD (uio0) and
+    the registered pad state the logic analyzer samples, one entry per clock."""
+
+    def __init__(self, chip):
+        self.chip = chip
+        self.sched = {}
+        self.td = []            # TD per clock: 0/1 driven, None released
+        self.history = []       # uio_eff[1:0] per clock (what LA_CTRL src 0 samples)
+        self.last_uio = 0
+        chip.watchers.append(self._wire)
+        chip.set_uio(0xFF, 0)
+
+    def _wire(self, pads):
+        _, out, oe = pads
+        assert oe & ~ETH_TD & 0xFF == 0, f"only TD is ever driven: uio_oe={oe:02x}"
+        self.td.append(out & 1 if oe & 1 else None)
+        self.history.append(((oe & out) | (~oe & self.last_uio)) & 3)
+        self.last_uio = self.chip.uio
+        lv = self.sched.pop(self.chip.cycle + 1, None)
+        if lv is not None:
+            self.chip.set_uio(ETH_RD, ETH_RD if lv else 0)
+
+    async def send(self, levels, gap=20):
+        """Play per-clock RD levels starting `gap` clocks from now; returns when done."""
+        t0 = self.chip.cycle + gap
+        for i, lv in enumerate(levels):
+            self.sched[t0 + i] = lv
+        while self.sched:
+            await self.chip.tick()
+        await self.chip.tick(40)
+
+
+async def eth_rx_result(chip, nbytes=64):
+    cur = await chip.read(G["DMA_B_CUR"])
+    evt = await chip.read(G["EVT_REG"])
+    data = None
+    if nbytes:
+        chip.half = 2
+        data = bytes(le_bytes(await sram_read(chip, usbdrv.ETH_RX_BASE // 2, nbytes // 2), nbytes))
+        chip.half = 3
+    return cur, evt, data
+
+
+@cocotb.test(timeout_time=120, timeout_unit="ms")
+async def test_eth_10baset_bidirectional(dut):
+    """10BASE-T (10 Mb/s Manchester) TX + RX through uio0/uio1 at 40 MHz, in cycle-exact
+    lockstep with ProtoCoreISS: link pulses, ARP request RX with DMA-B + hardware CRC-32
+    residue check, phase/jitter/drift sweep, bad FCS rejected, ARP reply TX from bank 0
+    with a hardware FCS (decoded independently), and a concurrent bank-1 RLE capture."""
+    chip = await start(dut, clk_ns=ETH_CLK_NS)
+    link = EthLink(chip)
+    progs = assemble_programs(FIRMWARE / "eth_10baset_trx.pasm")
+    eth = usbdrv  # tools/rp2350_driver: plans and framing helpers (the RP2350 side)
+
+    # ---- bring-up: SRAM (both banks defined), firmware, short NLP period
+    await chip.write(G["SYS_CFG"], 0x9)
+    chip.half = 2
+    await sram_write(chip, 0x000, [0] * 256)
+    await sram_write(chip, 0x100, [0] * 256)
+    chip.half = 3
+    await usb_run(chip, eth.eth_start_plan(progs, ETH_NLP))
+
+    # ---- 1. NLP link pulses while idle
+    mark = len(link.td)
+    await chip.tick(3 * ETH_NLP + 50)
+    td = link.td[mark:]
+    rises = [i for i in range(1, len(td)) if td[i] is not None and td[i - 1] is None]
+    assert len(rises) >= 3, f"link pulses: {rises}"
+    for r in rises:
+        assert td[r:r + 5] == [1, 1, 1, 1, None], f"NLP = high 100 ns: {td[r:r + 6]}"
+    gaps = {b - a for a, b in zip(rises, rises[1:])}
+    period = eth.eth_nlp_period(*eth.eth_nlp_counts(ETH_NLP))
+    assert gaps == {period} and abs(period - ETH_NLP) <= 1, f"NLP spacing {gaps}"
+    dut._log.info(f"10BASE-T NLP: {len(rises)} pulses, {4 * ETH_CLK_NS} ns wide, every "
+                  f"{period} clocks ({period * ETH_CLK_NS / 1000:.3f} us; 16 ms default)")
+
+    # ---- 2 + 6. ARP request RX (64 bytes with FCS), RLE capture armed before it
+    request = eth.arp_request(PEER_MAC, PEER_IP, ETH_IP)
+    good = request + zlib.crc32(request).to_bytes(4, "little")
+    pre = b"\x55" * 7 + b"\xd5"
+    await usb_run(chip, eth.eth_la_plan() + eth.eth_rx_plan())
+    hist0 = len(link.history)
+    spi0 = chip.spi_writes
+    await link.send(eth_wire_levels(pre + good))           # no host SPI traffic meanwhile
+    assert chip.spi_writes == spi0
+    cur, evt, data = await eth_rx_result(chip)
+    assert cur >> 13 & 1 and cur & 0x3FF == 64 and not cur >> 14 & 1, f"DMA-B {cur:#06x}"
+    assert evt & 0b1010 == 0b1010, f"DMA_B_DONE + EVT_CRC32_OK (evt_flags[3]): {evt:04b}"
+    assert data == good, f"bank 0 holds DA .. FCS: {data.hex()}"
+    dut._log.info(f"10BASE-T RX: 64-byte ARP request in bank 0, CRC-32 residue OK "
+                  f"(EVT_REG={evt:04b})")
+
+    st = await chip.read(G["LA_STATUS"])
+    assert st >> 11 & 0x1F == 0b01110, f"LA triggered, done, wrapped, no overflow: {st:#06x}"
+    assert await chip.read(G["EVT_REG"]) & 4, "LA_DONE"
+    chip.half = 2
+    ring = await sram_read(chip, 0x100, 256)
+    chip.half = 3
+    wptr = st & 0xFF
+    words = ring[wptr:] + ring[:wptr]                      # oldest first = the trigger word
+    runs = rle_decode(words)
+    assert runs[0][0] & 2, "first captured value: RD high (the carrier trigger)"
+    rec = []
+    for v in link.history[hist0:]:
+        if rec and rec[-1][0] == v:
+            rec[-1][1] += 1
+        else:
+            rec.append([v, 1])
+    vals = [v for v, _ in runs]
+    match = [j for j in range(len(rec) - len(runs) + 1)
+             if all(rec[j + i][0] == vals[i] for i in range(len(runs))) and
+             all(rec[j + i - 1][1] == runs[i][1] for i in range(1, len(runs)))]
+    assert len(match) == 1, f"LA runs found {len(match)} times in the pad history"
+    assert rec[match[0] - 1][0] & 2 == 0, "trigger = the first RD rising edge of the frame"
+    nlp = sum(1 for v, _ in runs if v & 1)
+    dut._log.info(f"LA: {len(runs)} RLE values ({sum(w >> 15 for w in words)} EXT) identical "
+                  f"edge-for-edge to TD/RD, incl. {nlp} TD link pulse(s), captured "
+                  f"while DMA-B wrote bank 0; status {st:#06x}")
+
+    # ---- 3. phase / jitter / drift sweep (RX)
+    rng = random.Random(10)
+    cases = [(p, 0, 0) for p in (0, 1, 2, 3)] + [(p + 0.5, 12, 0) for p in (0, 1)] + \
+        [(0.5, 0, 1000), (0.5, 0, -1000)]
+    results = []
+    for phase, jit, ppm in cases:
+        await usb_run(chip, eth.eth_rx_plan())
+        body = bytearray(rng.randrange(256) for _ in range(60))
+        frame = bytes(body) + zlib.crc32(bytes(body)).to_bytes(4, "little")
+        await link.send(eth_wire_levels(pre + frame, phase, jit, ppm, rng))
+        cur, evt, data = await eth_rx_result(chip, 64 if not results else 0)
+        ok = cur & 0x3FF == 64 and evt & 0b1010 == 0b1010 and data in (None, frame)
+        results.append(ok)
+        assert ok, f"RX phase {phase} jitter +-{jit} ns drift {ppm} ppm: {cur:#06x} {evt:04b}"
+    dut._log.info("10BASE-T RX sweep passed: integer clock phases 0..3 (+0..75 ns); +-12 ns "
+                  "random edge jitter with edges mid-way between sample clocks; +-1000 ppm "
+                  "frequency offset at a half-clock start phase")
+
+    # ---- 4. bad FCS: one flipped bit -> no CRC32_OK and no reply on the wire
+    await usb_run(chip, eth.eth_rx_plan())
+    bad = bytearray(good)
+    bad[33] ^= 0x01
+    await link.send(eth_wire_levels(pre + bytes(bad), 1))
+    cur, evt, data = await eth_rx_result(chip)
+    assert cur & 0x3FF == 64 and evt & 0b1010 == 0b0010, f"no CRC32_OK: {evt:04b}"
+    assert data == bytes(bad)
+    reply = eth.arp_reply(data[:-4], ETH_MAC, ETH_IP) if evt & 8 else None
+    assert reply is None
+    mark = len(link.td)
+    await chip.tick(2 * ETH_NLP)
+    driven = [i for i, v in enumerate(link.td[mark:]) if v is not None]
+    assert len(driven) <= 4 * 3, "only link pulses: no frame transmitted"
+
+    # ---- 5. ARP reply from bank 0 with the hardware-appended FCS
+    reply = eth.arp_reply(good[:-4], ETH_MAC, ETH_IP)
+    assert len(reply) == 60
+    chip.half = 2
+    await sram_write(chip, usbdrv.ETH_TX_BASE // 2, le_words(reply))
+    chip.half = 3
+    mark = len(link.td)
+    await usb_run(chip, eth.eth_tx_plan(len(reply)))
+    await chip.tick(80 + 32 * (8 + 64) + 60)
+    octets, idle = eth_decode_td(link.td[mark:])
+    assert octets[:8] == pre, f"preamble + SFD: {octets[:8].hex()}"
+    assert octets[8:-4] == reply, "60 reply bytes streamed from bank 0"
+    assert octets[-4:] == zlib.crc32(reply).to_bytes(4, "little"), "hardware FCS = zlib.crc32"
+    assert 12 <= idle <= 14, f"TP_IDL high {idle} clocks"
+    assert (await chip.read(G["DMA_A_CUR"])) >> 13 & 1, "DMA_A done"
+    dut._log.info(f"10BASE-T TX: ARP reply {len(octets)} octets (preamble+SFD+60+FCS), "
+                  f"50 ns half bits, no gaps, FCS {octets[-4:].hex()}, TP_IDL {idle * 25} ns")
+    await chip.finish("10base-t")

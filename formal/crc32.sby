@@ -1,0 +1,24 @@
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+cover: mode cover
+prove: depth 6
+cover: depth 18
+timeout 28
+
+[engines]
+smtbmc yices
+
+[script]
+read_verilog -formal crc32_unit.v
+prove: read_verilog -formal -sv crc32_formal.sv
+cover: read_verilog -formal -sv -D IEEE_VECTOR crc32_formal.sv
+prep -top crc32_formal
+check -assert
+
+[files]
+../src/crc32_unit.v
+crc32_formal.sv

@@ -14,7 +14,7 @@ smtbmc yices
 [script]
 read_verilog -formal -I. proto_engine.v bitstream_unit.v
 proc
-expose proto_engine/w:delay_cnt proto_engine/w:div_cnt proto_engine/w:y_reg proto_engine/w:ss_pin proto_engine/w:isr_cnt proto_engine/w:osr_cnt proto_engine/w:pins proto_engine/w:in_rot proto_engine/w:prev_rot
+expose proto_engine/w:tick_q proto_engine/w:shiftctrl proto_engine/w:delay_cnt proto_engine/w:div_cnt proto_engine/w:y_reg proto_engine/w:ss_pin proto_engine/w:isr_cnt proto_engine/w:osr_cnt proto_engine/w:pins proto_engine/w:in_rot proto_engine/w:prev_rot proto_engine/w:dp_on proto_engine/w:dp_in proto_engine/w:dp_lock proto_engine/w:win_hit proto_engine/w:rs_en proto_engine/w:rs_edge proto_engine/w:rs_own proto_engine/w:rs_accept
 read_verilog -formal -sv -I. engine_stall_formal.sv
 prep -top engine_stall_formal
 check -assert
