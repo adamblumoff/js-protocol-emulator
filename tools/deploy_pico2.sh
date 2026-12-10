@@ -17,6 +17,7 @@ files=(isa_constants.py rp2350_driver.py bench_firmware.py bench_suite.py)
 stage=""
 port=""
 copy=1
+alt_pins=0
 
 usage() {
   sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
@@ -28,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --stage) stage=${2:?--stage needs 1, 2, 3, 4 or all}; shift 2 ;;
     --port) port=${2:?--port needs a device}; shift 2 ;;
     --no-copy) copy=0; shift ;;
+    --alt-pins) alt_pins=1; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 2 ;;
   esac
@@ -67,9 +69,14 @@ if [[ -n "$stage" ]]; then
   else
     call="ok = bench_suite.STAGES['$stage']().passed"
   fi
+  alt_call=""
+  if [[ $alt_pins -eq 1 ]]; then
+    alt_call="bench_suite.use_alt_pins()"
+  fi
   # soft-reset so the freshly copied modules are imported, not cached ones
   # (a remote exception makes mpremote exit non-zero; sys.exit() would soft-reset instead)
   "$mpremote" "${connect[@]}" soft-reset + exec "import bench_suite
+$alt_call
 $call
 if not ok:
     raise RuntimeError('ProtoCore bench: stage $stage FAILED')"
