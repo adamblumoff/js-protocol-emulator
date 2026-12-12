@@ -54,6 +54,9 @@ module mem_subsys (
     // logic analyzer sources
     input  wire [3:0]  ticks,
     input  wire [7:0]  uio_eff,
+`ifdef PC_MRX_DDR
+    input  wire [7:0]  mrx_rise, mrx_fall,
+`endif
     // SRAM macro pins
     output wire        s0_men,
     output wire        s0_wen,
@@ -114,6 +117,12 @@ module mem_subsys (
   wire        crc_a = (crc_src == 2'd1);
   wire        crc_b = (crc_src == 2'd2);
 
+  wire        crc_rx = (crc_src == 2'd3);
+  wire        rx_init, rx_feed, rx_store;
+  wire [7:0]  rx_octet, rx_payload;
+  wire [8:0]  rx_addr;
+  wire [15:0] rx_ctrl, rx_head, rx_good, rx_bad, rx_drops, rx_type, rx_filtered;
+
   crc32_unit u_crc (
       .clk       (clk),
       .rst_n     (rst_n),
@@ -129,9 +138,9 @@ module mem_subsys (
       .val       (crc_val),
       .src       (crc_src),
       .append_fcs(crc_append),
-      .dma_init  ((crc_a & a_crc_init) | (crc_b & b_crc_init)),
-      .feed      ((crc_a & a_crc_feed) | (crc_b & b_crc_feed)),
-      .feed_byte (crc_b ? b_crc_byte : a_crc_byte),
+      .dma_init  ((crc_a & a_crc_init) | (crc_b & b_crc_init) | (crc_rx & rx_init)),
+      .feed      ((crc_a & a_crc_feed) | (crc_b & b_crc_feed) | (crc_rx & rx_feed)),
+      .feed_byte (crc_rx ? rx_octet : crc_b ? b_crc_byte : a_crc_byte),
       .busy      (crc_busy),
       .match     (crc_match),
       .fcs       (crc_fcs)
@@ -396,6 +405,31 @@ module mem_subsys (
     end
   end
 
+  // A queued Manchester byte can use an unused DMA-B slot. No other
+  // requester ever waits for the receiver, including on host readback.
+`ifdef PC_MRX_DDR
+  wire [15:0] rx_debug;
+`endif
+  manchester_rx u_mrx (
+`ifdef PC_MRX_DDR
+      .pins(mrx_rise), .pins_fall(mrx_fall), .crc_value(crc_val),
+      .debug_addr(reg_addr[2:0]), .debug_data(rx_debug),
+      .trace_seek(wr_at(reg_wr_en, reg_addr, 7'h75)),
+      .trace_next(reg_rd_fx && reg_addr == 7'h76),
+`else
+      .pins(uio_eff),
+`endif
+      .clk(clk), .rst_n(rst_n), .en(sram_en && crc_rx),
+      .wr_ctrl(wr_at(reg_wr_en, reg_addr, `REG_MRX_CTRL)),
+      .wr_type(wr_at(reg_wr_en, reg_addr, `REG_MRX_TYPE)),
+      .ethertype(rx_type), .filtered(rx_filtered),
+      .pop(wr_at(reg_wr_en, reg_addr, `REG_MRX_HEAD) && reg_wdata[0]),
+      .wdata(reg_wdata), .ctrl_rd(rx_ctrl), .head_rd(rx_head),
+      .good(rx_good), .bad(rx_bad), .drops(rx_drops),
+      .crc_match(crc_match), .init_crc(rx_init), .feed_crc(rx_feed), .octet(rx_octet),
+      .slot(cyc == 2 && !b_sreq), .store(rx_store), .byte_addr(rx_addr), .payload(rx_payload)
+  );
+
   // ---------------------------------------------------------------- bank 0 arbiter
   reg        b0_req;
   reg        b0_we;
@@ -419,11 +453,11 @@ module mem_subsys (
         b0_bm    = a_sbm;
       end
       2'd2: begin
-        b0_req   = b_sreq;
-        b0_we    = b_swe;
-        b0_addr  = b_saddr;
-        b0_wdata = b_swdata;
-        b0_bm    = b_sbm;
+        b0_req   = b_sreq | rx_store;
+        b0_we    = b_swe | rx_store;
+        b0_addr  = rx_store ? rx_addr[8:1] : b_saddr;
+        b0_wdata = rx_store ? {2{rx_payload}} : b_swdata;
+        b0_bm    = rx_store ? (rx_addr[0] ? 16'hFF00 : 16'h00FF) : b_sbm;
       end
       default: begin
         b0_req = h_b0;
@@ -505,6 +539,16 @@ module mem_subsys (
       `REG_CRC32_RES_HI:  rdata = crc_res[31:16];
       `REG_CRC32_VAL_LO:  rdata = crc_val[15:0];
       `REG_CRC32_VAL_HI:  rdata = crc_val[31:16];
+`ifdef PC_MRX_DDR
+      7'h70, 7'h71, 7'h72, 7'h73, 7'h74, 7'h75, 7'h76, 7'h77: rdata = rx_debug;
+`endif
+      `REG_MRX_CTRL:      rdata = rx_ctrl;
+      `REG_MRX_HEAD:      rdata = rx_head;
+      `REG_MRX_GOOD:      rdata = rx_good;
+      `REG_MRX_BAD:       rdata = rx_bad;
+      `REG_MRX_DROPS:     rdata = rx_drops;
+      `REG_MRX_TYPE:      rdata = rx_type;
+      `REG_MRX_FILTERED:  rdata = rx_filtered;
       `REG_LA_CTRL:       rdata = la_ctrl_rd;
       `REG_LA_PRESC:      rdata = la_presc_rd;
       `REG_LA_TRIG:       rdata = la_trig_rd;

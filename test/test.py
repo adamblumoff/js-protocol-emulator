@@ -1802,11 +1802,9 @@ class EthLink:
 async def eth_rx_result(chip, nbytes=64):
     cur = await chip.read(G["DMA_B_CUR"])
     evt = await chip.read(G["EVT_REG"])
-    data = None
-    if nbytes:
-        chip.half = 2
-        data = bytes(le_bytes(await sram_read(chip, usbdrv.ETH_RX_BASE // 2, nbytes // 2), nbytes))
-        chip.half = 3
+    chip.half = 2
+    data = bytes(le_bytes(await sram_read(chip, usbdrv.ETH_RX_BASE // 2, nbytes // 2), nbytes))
+    chip.half = 3
     return cur, evt, data
 
 
@@ -1890,15 +1888,13 @@ async def test_eth_10baset_bidirectional(dut):
     rng = random.Random(10)
     cases = [(p, 0, 0) for p in (0, 1, 2, 3)] + [(p + 0.5, 12, 0) for p in (0, 1)] + \
         [(0.5, 0, 1000), (0.5, 0, -1000)]
-    results = []
     for phase, jit, ppm in cases:
         await usb_run(chip, eth.eth_rx_plan())
         body = bytearray(rng.randrange(256) for _ in range(60))
         frame = bytes(body) + zlib.crc32(bytes(body)).to_bytes(4, "little")
         await link.send(eth_wire_levels(pre + frame, phase, jit, ppm, rng))
-        cur, evt, data = await eth_rx_result(chip, 64 if not results else 0)
-        ok = cur & 0x3FF == 64 and evt & 0b1010 == 0b1010 and data in (None, frame)
-        results.append(ok)
+        cur, evt, data = await eth_rx_result(chip)
+        ok = cur & 0x3FF == 64 and evt & 0b1010 == 0b1010 and data == frame
         assert ok, f"RX phase {phase} jitter +-{jit} ns drift {ppm} ppm: {cur:#06x} {evt:04b}"
     dut._log.info("10BASE-T RX sweep passed: integer clock phases 0..3 (+0..75 ns); +-12 ns "
                   "random edge jitter with edges mid-way between sample clocks; +-1000 ppm "

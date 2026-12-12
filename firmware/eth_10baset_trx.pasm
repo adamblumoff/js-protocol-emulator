@@ -4,8 +4,9 @@
 ; line receiver, low when idle). IEEE 802.3 Manchester: a 1 is low then high.
 ;
 ; flags  0 GO    host -> tx    send the frame armed in DMA-A (auto-cleared)
-;        1 EOF   rx -> DMA-B   carrier lost: end of the received frame (DMA-B cmt flag)
+;        1 EOF   SM3 (or standalone DPLL RX) -> DMA-B commit
 ;        2 TRIG  tx -> DMA-A   start streaming the payload (DMA-A trigger flag)
+;        3 EOF   SM3 -> DMA-A  commit the second receive phase
 ;        5 DMA_B_DONE, 7 CRC32_OK  (hardware: frame received, FCS residue good)
 
 .program tx
@@ -30,7 +31,7 @@ outer:  SET Y, 31               ; Y
 tmo:    JMP X-- outer
         MOV X, ISR
         JMP X-- zdec
-        SET PINDIRS, 1 [3]      ; NLP: pad high (the pin value is 0 = high)
+nlp:    SET PINDIRS, 1 [3]      ; NLP: pad high (the pin value is 0 = high)
         SET PINDIRS, 0
         JMP idle
 zdec:   MOV ISR, X
@@ -51,11 +52,10 @@ pay:    OUT PINS, 1 BTU [1]     ; DA .. FCS, 4 clocks per bit, no gaps
         SET PINDIRS, 0          ; release the driver (line idle); pc 31 -> 0 = idle
 
 .program rx
-; SM1, bank 1. RD = uio1 is the DPLL resync pin (in_base 14 + rs_off 3); both edges,
-; CLKDIV 4 (one tick per bit), rs_phase 3, dpll_win 6: the window is +-1 clock around
-; the mid-bit edge, so bit-boundary edges are ignored. Virtual pin 14 (in_base, jmp_pin)
-; is the decoded bit: the RD level after the last accepted mid-bit edge (0 after a
-; carrier loss), sampled by the tick halfway between mid-bit edges.
+; Standalone DPLL receiver for eth_start_plan. Virtual pin 14 follows the
+; last accepted mid-bit edge. At four clocks/bit, a boundary sampled one
+; clock late can fall in the three-to-five-clock window. Eth10BaseTTrx
+; uses the fixed-rate entries below instead.
 ; Shift right, autopush 8 (DMA-B drains the RX FIFO into bank 0 and feeds the CRC-32
 ; unit), flag = carrier loss only, wrap = data with wrap_cond 1.
 w:      WAIT 1 PIN 0            ; a 1 (stalls over 0s and while there is no carrier)
@@ -65,7 +65,38 @@ c:      JMP PIN data            ; the bit after a 1: another 1 ends the SFD (..1
         JMP PIN c               ; 1, 0, 1, 0 ...: still a preamble
         JMP w
 data:   IN PINS, 1              ; DA .. FCS, one bit per tick, until carrier loss
-        IRQ SET 1               ; EOF: DMA-B completes and checks the CRC-32 residue
+eof:    IRQ SET 1               ; EOF: DMA-B completes and checks the CRC-32 residue
         MOV ISR, NULL           ; drop the bits sampled after the FCS
         JMP FLAG w
         JMP w
+
+; Fixed-rate receiver pair. Both lock to the first rising preamble midpoint.
+; Sample the second half of each bit on clock 0 (SM1) or 1 (SM2) relative
+; to that edge. Do not move the sampling point on a bit-boundary edge.
+; Check the next preamble 1 at +8/+9, so one link pulse cannot start RX.
+late:   WAIT 1 EDGE 0 [7]
+        JMP again
+early:  WAIT 1 EDGE 0 [6]
+        JMP again
+hunt:   JMP PIN bits [3]        ; after a 1, a second 1 ends the SFD
+again:  JMP PIN hunt [3]        ; 10 followed by 1, else wrap to acquisition
+bits:   IN PINS, 1 [2]
+        JMP bits
+
+; SM3 sees every RD sample. Require a second rising edge to ignore a lone
+; link pulse. Six consecutive low clocks exceed the longest Manchester low
+; (four clocks plus one of uncertainty). Commit both DMAs before another
+; byte can collect after TP_IDL. The next arm restarts all three receivers.
+guard:  SET Y, 9
+        WAIT 1 EDGE 0
+        WAIT 1 EDGE 0 TIMEOUT
+        JMP FLAG guard
+watch:  JMP PIN watch
+        JMP PIN watch
+        JMP PIN watch
+        JMP PIN watch
+        JMP PIN watch
+        JMP PIN watch
+        IRQ SET 1
+        IRQ SET 3
+park:   JMP park

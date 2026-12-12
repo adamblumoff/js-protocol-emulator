@@ -59,6 +59,9 @@ module proto_engine #(
     input  wire        wide,          // pair mode: 64-word program space
     // instruction fetch (imem[pc_o], forced to 0 by the parent while !run)
     output wire [5:0]  pc_o,
+`ifdef PC_FPGA_IMEM
+    output wire [4:0]  fetch_addr,
+`endif
     input  wire [15:0] instr_i,
     output wire        tick_o,
     // pin sources for the virtual input space
@@ -1012,6 +1015,13 @@ module proto_engine #(
   wire [5:0] pc_nx     = pc_jump               ? m6(pc_jump_val, wide) :
                          skip_loop             ? top_inc               :
                          (at_top & ~wrap_exit) ? m6(wrap_bot, wide)    : pc_inc;
+
+`ifdef PC_FPGA_IMEM
+  // Synchronous block RAM samples the same low bits the PC will have
+  // after this edge, including holds, restarts and branches.
+  assign fetch_addr = !rst_n ? 5'd0 : restart ? wrap_bot[4:0] :
+                      complete ? pc_nx[4:0] : pc[4:0];
+`endif
 
   // ------------------------------------------------------------------ pin write + side-set
   wire [15:0] pmask16  = rotl16({8'd0, pw_mask8}, out_base);

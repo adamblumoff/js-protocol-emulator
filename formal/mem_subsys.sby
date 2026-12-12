@@ -27,12 +27,12 @@ port: read_verilog -formal -sv -I. mem_subsys_formal.sv
 port: prep -top sram_port_formal
 # Each of the six macro inputs is driven directly by a boundary flop.
 port: select -assert-count 6 sram_port/w:a_men sram_port/w:a_wen sram_port/w:a_ren sram_port/w:a_addr sram_port/w:a_din sram_port/w:a_bm %u %ci1 sram_port/t:$dff %i
-~port: read_verilog -formal -I. crc32_unit.v dma_engine.v logic_analyzer.v mem_subsys.v
+~port: read_verilog -formal -I. crc32_unit.v dma_engine.v logic_analyzer.v manchester_rx.v mem_subsys.v
 ~port: hierarchy -top mem_subsys
 ~port: proc
 ~port: flatten
 ~port: expose mem_subsys/w:cyc mem_subsys/w:h_busy mem_subsys/w:h_ret mem_subsys/w:h_b0 mem_subsys/w:h_b1 mem_subsys/w:h_do_w mem_subsys/w:rd_buf mem_subsys/w:b0_rd_data
-~port: expose mem_subsys/w:a_sreq mem_subsys/w:a_swe mem_subsys/w:b_sreq mem_subsys/w:b_swe mem_subsys/w:b0_req mem_subsys/w:a_tx_push mem_subsys/w:b_tx_push mem_subsys/w:a_tx_own mem_subsys/w:b_tx_own mem_subsys/w:a_rx_pop mem_subsys/w:b_rx_pop
+~port: expose mem_subsys/w:rx_store mem_subsys/w:a_sreq mem_subsys/w:a_swe mem_subsys/w:b_sreq mem_subsys/w:b_swe mem_subsys/w:b0_req mem_subsys/w:a_tx_push mem_subsys/w:b_tx_push mem_subsys/w:a_tx_own mem_subsys/w:b_tx_own mem_subsys/w:a_rx_pop mem_subsys/w:b_rx_pop
 ~port: expose mem_subsys/w:a_busy mem_subsys/w:b_busy mem_subsys/w:a_cur_rd mem_subsys/w:b_cur_rd mem_subsys/w:u_dma_a.byte_a mem_subsys/w:u_dma_b.byte_a mem_subsys/w:u_dma_a.rd_infl mem_subsys/w:u_dma_b.rd_infl mem_subsys/w:u_dma_a.rd_stale mem_subsys/w:u_dma_b.rd_stale
 ~port: expose mem_subsys/w:la_armed mem_subsys/w:la_done mem_subsys/w:la_wreq mem_subsys/w:la_waddr mem_subsys/w:la_wword
 main: read_verilog -formal -I. proto_engine.v bitstream_unit.v
@@ -50,6 +50,7 @@ check -assert
 ../src/crc32_unit.v
 ../src/dma_engine.v
 ../src/logic_analyzer.v
+../src/manchester_rx.v
 ../src/mem_subsys.v
 ../src/proto_engine.v
 ../src/bitstream_unit.v

@@ -71,6 +71,15 @@ module protocore_top #(
   // ------------------------------------------------------------------ input synchronizers
   reg [7:0] uio_s1;
   reg [7:0] uio_sync;
+`ifdef PC_MRX_DDR
+  // Same pad, two sampling phases. Each path has its own two flops.
+  // Cross the half-cycle before any output override or pin selection.
+  reg [7:0] fall_s1, fall_sync;
+  always @(negedge clk) begin
+    fall_s1 <= uio_in;
+    fall_sync <= fall_s1;
+  end
+`endif
   reg [4:0] gp_s1;
   reg [4:0] gp_sync;
 
@@ -208,6 +217,11 @@ module protocore_top #(
   wire [63:0] eng_rdata_all;  // engine k: [16*k +: 16]
   wire [31:0] rx_head_all;    // engine k: [8*k +: 8]
   wire [23:0] pc_all;         // engine k: [6*k +: 6]
+`ifdef PC_FPGA_IMEM
+  wire [19:0] fetch_all;
+  wire [4:0] host_next = !rst_n ? 5'd0 : wr_iaddr ? reg_wdata[4:0] :
+                         wr_idata ? imem_addr_inc[4:0] : imem_addr[4:0];
+`endif
   wire [63:0] bank_q_all;     // bank k read data: [16*k +: 16]
   wire [3:0]  rx_empty;
   wire [3:0]  rx_full;
@@ -244,13 +258,36 @@ module protocore_top #(
       localparam [2:0] SEL = k + 1;
       localparam [1:0] KID = k;
 
-      // ---- IMEM bank k: private 32 x 16 flops, local read-address mux
+      // ---- IMEM bank k
+`ifdef PC_FPGA_IMEM
+      (* ram_style = "block", no_rw_check *)
+`endif
       reg  [15:0] mem [0:BANK_DEPTH-1];
       wire        we_k = wr_idata & (imem_bcast | (imem_addr[6:5] == KID));
       always @(posedge clk) begin
         if (we_k) mem[imem_addr[4:0]] <= reg_wdata;
       end
 
+`ifdef PC_FPGA_IMEM
+      // Use the next owner and address so a synchronous read has the
+      // same cycle semantics as the ASIC's asynchronous bank. Forward a
+      // concurrent write explicitly, independent of RAM collision mode.
+      wire [4:0] fetch_k;
+      if (k % 2 == 1) begin : g_odd
+        assign fetch_k = pair_nx[k/2] ? fetch_all[5*(k-1) +: 5] : fetch_all[5*k +: 5];
+      end else begin : g_even
+        assign fetch_k = fetch_all[5*k +: 5];
+      end
+      wire [4:0] raddr_k = bank_busy_nx[k] ? fetch_k : host_next;
+      reg [15:0] ram_q, write_q;
+      reg forward;
+      always @(posedge clk) begin
+        ram_q <= mem[raddr_k];
+        forward <= we_k && (raddr_k == imem_addr[4:0]);
+        write_q <= reg_wdata;
+      end
+      assign bank_q_all[16*k +: 16] = forward ? write_q : ram_q;
+`else
       wire [4:0]  fetch_k;
       if (k % 2 == 1) begin : g_odd
         // odd bank k is borrowed by engine k-1 in pair mode
@@ -261,6 +298,7 @@ module protocore_top #(
       end
       wire [4:0]  raddr_k = bank_busy[k] ? fetch_k : imem_addr[4:0];
       assign bank_q_all[16*k +: 16] = mem[raddr_k];
+`endif
 
       // ---- instruction for engine k
       wire        wide_k  = (k == 0) ? pair01 : ((k == 2) ? pair23 : 1'b0);
@@ -295,6 +333,9 @@ module protocore_top #(
           .clkdiv_rst      (sm_cdrst[k]),
           .wide            (wide_k),
           .pc_o            (pc_all[6*k +: 6]),
+`ifdef PC_FPGA_IMEM
+          .fetch_addr      (fetch_all[5*k +: 5]),
+`endif
           .instr_i         (instr_k),
           .tick_o          (ticks[k]),
           .uio_sync        (uio_sync),
@@ -344,23 +385,36 @@ module protocore_top #(
   // One pop per RX FIFO per cycle: host read first, then a DMA channel, then the
   // lowest-numbered linked engine. The seed is a pure flop function (host_spi
   // strobes, DMA state, FIFO counts). Losers see "empty" (blocking PULL stalls).
-  reg [3:0] claimed;
-  integer   a;
+  // Compare targets in parallel. A request blocks all later users of the
+  // same FIFO even if it lost to the host or DMA. The FIFO pops only once.
+  wire [3:0] unavailable = rx_empty | host_rx_rd | dma_rx_pop;
+  integer a, b;
   always @* begin
-    claimed = host_rx_rd | dma_rx_pop;
-    rx_pop  = (host_rx_rd & ~rx_empty) | dma_rx_pop;
+    rx_pop = host_rx_rd;
     for (a = 0; a < 4; a = a + 1) begin
-      link_empty[a] = rx_empty[tgt_all[2*a +: 2]] | claimed[tgt_all[2*a +: 2]];
-      if (link_req[a]) begin
-        if (!link_empty[a]) rx_pop[tgt_all[2*a +: 2]] = 1'b1;
-        claimed[tgt_all[2*a +: 2]] = 1'b1;
-      end
+      link_empty[a] = unavailable[tgt_all[2*a +: 2]];
+      for (b = 0; b < a; b = b + 1)
+        if (link_req[b] && tgt_all[2*b +: 2] == tgt_all[2*a +: 2])
+          link_empty[a] = 1'b1;
+      if (link_req[a]) rx_pop[tgt_all[2*a +: 2]] = 1'b1;
     end
+    rx_pop = (rx_pop & ~rx_empty) | dma_rx_pop;
   end
 
   // ------------------------------------------------------------------ memory subsystem
   wire [15:0] mem_rdata;
   wire [7:0]  uio_eff = (uio_oe_r & uio_out_r) | (~uio_oe_r & uio_sync);
+`ifdef PC_MRX_DDR
+  // Delay both halves of each pair identically. Only fall_sync -> fall_q
+  // has a half-period budget. All subsequent muxes have a full period.
+  reg [7:0] fall_q, rise_q, oe_q, out_q;
+  always @(posedge clk) begin
+    fall_q <= fall_sync;
+    rise_q <= uio_eff;
+    oe_q <= uio_oe_r;
+    out_q <= uio_out_r;
+  end
+`endif
 
   mem_subsys u_mem (
       .clk        (clk),
@@ -387,6 +441,10 @@ module protocore_top #(
       .dma_tx_data(dma_tx_data),
       .ticks      (ticks),
       .uio_eff    (uio_eff),
+`ifdef PC_MRX_DDR
+      .mrx_rise   (rise_q),
+      .mrx_fall   ((oe_q & out_q) | (~oe_q & fall_q)),
+`endif
       .s0_men     (s0_men),
       .s0_wen     (s0_wen),
       .s0_ren     (s0_ren),
@@ -428,6 +486,9 @@ module protocore_top #(
       3'd2:    reg_rdata = eng_rdata_all[31:16];
       3'd3:    reg_rdata = eng_rdata_all[47:32];
       3'd4:    reg_rdata = eng_rdata_all[63:48];
+`ifdef PC_MRX_DDR
+      3'd7,
+`endif
       3'd5,
       3'd6:    reg_rdata = mem_rdata;
       default: reg_rdata = 16'd0;
@@ -476,7 +537,7 @@ module protocore_top #(
   assign uio_oe  = uio_oe_r;
 
   // pindirs of the dedicated outputs (virtual pins 8..14) have no pad to drive
-  wire _unused_top = &{1'b0, sm_oe_all[59:53], sm_oe_all[44:38], sm_oe_all[29:23], sm_oe_all[14:8]};
+  wire _unused_top = &{1'b0, pc_all, sm_oe_all[59:53], sm_oe_all[44:38], sm_oe_all[29:23], sm_oe_all[14:8]};
 
 endmodule
 

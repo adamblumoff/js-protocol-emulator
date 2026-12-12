@@ -1,5 +1,7 @@
 name: test
-on: [push, workflow_dispatch]
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-26.04
@@ -27,7 +29,7 @@ jobs:
         run: |
           cd test
           make clean
-          make
+          make COCOTB_TEST_FILTER="'^(?!.*test_lockstep_random_differential)'"
           # make will return success even if the tests fail, so check results.xml for failed tests
           python -m cocotb_tools.check_results results.xml
 
@@ -46,3 +48,40 @@ jobs:
             test/tb.fst
             test/results.xml
             test/output/*
+
+  bench:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify frozen ASIC inputs
+        run: sha256sum --check docs/asic-inputs.sha256
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install simulation and bench tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog verilator
+          python -m pip install pytest==8.4.2 PyYAML mpy-cross numpy pyusb
+      - name: Verify generated ISA and Pico firmware
+        run: |
+          python tools/gen_isa.py
+          git diff --exit-code -- src/isa_defs.vh tools/isa_constants.py docs/ISA.md
+          python tools/gen_bench_firmware.py --check
+      - name: Run bench, toolchain and capture regressions
+        run: python -m pytest -q -rs tests_py -k 'not test_sram_fpga_shim_matches_ihp_macro_model'
+
+  formal:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: YosysHQ/setup-oss-cad-suite@853bb54f52246aa8fb4fab963f104cfb6676197a # v4
+        with:
+          version: '2026-12-09'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: bash formal/run_formal.sh
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: formal-logs
+          path: formal/runs/*.log

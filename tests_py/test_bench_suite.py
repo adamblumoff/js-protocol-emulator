@@ -4,6 +4,7 @@ imports, stages 1 and 3 end to end on ProtoCoreISS through pin-level SPI, the
 USB / 10BASE-T host codecs against the real firmware on the ISS, RTL lint, the SRAM
 shim against the IHP model, and the core + shim in lockstep with the ISS."""
 import ast
+import math
 import os
 import random
 import shutil
@@ -27,7 +28,7 @@ from tools.iss import ProtoCoreISS  # noqa: E402
 G = isa.GLOBAL_REGS
 FPGA = ROOT / "fpga" / "tang25k"
 CORE = ("project", "host_spi", "bitstream_unit", "proto_engine", "sram_port", "crc32_unit",
-        "dma_engine", "logic_analyzer", "mem_subsys", "protocore_top")
+        "dma_engine", "logic_analyzer", "manchester_rx", "mem_subsys", "protocore_top")
 CORE_SOURCES = [str(ROOT / "src" / (n + ".v")) for n in CORE]       # src/sram_bb.v excluded
 SHIM = FPGA / "sram_fpga_shim.v"
 FPGA_SOURCES = [str(FPGA / n) for n in ("tang25k_top.v", "tang25k_pll_40m.v",
@@ -83,7 +84,7 @@ def test_bench_firmware_generation_is_deterministic(tmp_path):
 
 
 # ====================================================================== MicroPython safety
-MICROPYTHON_IMPORTS = {"machine", "rp2", "time", "struct", "sys",
+MICROPYTHON_IMPORTS = {"machine", "rp2", "time", "struct", "sys", "micropython",
                        "isa_constants", "rp2350_driver", "bench_firmware"}
 
 
@@ -141,11 +142,11 @@ class IssBoard:
         self.cs_level, self.rst_n = 1, 1
         self.vectors = [] if record else None
 
-    def clock(self, n=1, sck=0, mosi=0):
+    def clock(self, n=1, sck=0, mosi=0, rd=0):
         m = self.m
         ui = self.cs_level | sck << 1 | mosi << 2
         for _ in range(n):
-            uio = m.uio_out & m.uio_oe
+            uio = (m.uio_out & m.uio_oe) | (rd << pcd.ETH_RD)
             pads = m.step(ui, uio, rst_n=self.rst_n)
             if self.vectors is not None:
                 self.vectors.append("%011x" % (self.rst_n << 40 | ui << 32 | uio << 24 |
@@ -196,6 +197,27 @@ class IssBoard:
 
 def _names(res):
     return {name for name, _, _ in res.items}
+
+
+def test_fast_spi_requires_stable_readback(monkeypatch):
+    from unittest.mock import Mock, call
+
+    bench = IssBoard().bench()
+    bench.hw = True
+    bench.spi = Mock()
+    monkeypatch.setattr(bs, "machine", Mock(freq=lambda: 120_000_000))
+    values = {G["VERSION"]: isa.VERSION, G["CAPABILITY"]: isa.CAPABILITY}
+    bench.drv.read_reg = Mock(side_effect=values.__getitem__)
+    assert bench.try_fast_spi()
+    assert bench.drv.read_reg.call_count == 64
+    assert bench.spi.init.call_args_list == [call(baudrate=4_800_000)]
+    bench.drv.read_reg.side_effect = [isa.VERSION, isa.CAPABILITY, 0]
+    assert not bench.try_fast_spi()
+    assert bench.spi.init.call_args == call(baudrate=4_000_000)
+    bench.drv.read_reg.side_effect = OSError("SPI fault")
+    with pytest.raises(OSError, match="SPI fault"):
+        bench.try_fast_spi()
+    assert bench.spi.init.call_args == call(baudrate=4_000_000)
 
 
 def test_stage1_spi_imem_sram_on_iss():
@@ -408,7 +430,7 @@ def test_usb_host_codec_against_usb_ls_device_firmware_on_iss():
         while t < len(seg):
             lv = levels[int(t)]
             symbols_rx.append(bs.USB_J if lv is None else lv)
-            if lv == bs.USB_SE0:
+            if symbols_rx[-3:] == [bs.USB_SE0, bs.USB_SE0, bs.USB_J]:
                 break
             t += USB_BIT
         return bs.usb_decode(bs.usb_rx_words(count, symbols_rx))
@@ -430,6 +452,63 @@ def test_usb_host_codec_against_usb_ls_device_firmware_on_iss():
     r = transact([bs.usb_token("IN", 0)])
     assert r["name"] == "DATA0" and r["payload"] == bs.USB_DEVICE_DESCRIPTOR[8:16]
     assert transact([bs.usb_token("IN", 9)]) is None, "another address: no reply"
+
+
+def test_eth_nlp_probe_then_normal_pulses():
+    bus = DirectBus(lambda _: 0)
+    d = DirectDriver(bus)
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    d.upload(bs._nlp_probe(programs["tx"]), bank=0)
+    d.configure(0, 0, 3)
+    d.write_reg(G["OD_MASK"], 1 << 8)
+    d.enable(0, restart=True)
+    bus.step(12)
+    assert [pins & 1 for _, pins, oe in bus.trace if oe & 1] == [1, 1, 1, 1, 0]
+    d.enable(0, False)
+
+    # No reset between diagnostic and production TX. A stale inverted
+    # output latch would drive every normal link pulse low.
+    trx = pcd.Eth10BaseTTrx(d, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx.start(nlp_clocks=300)
+    d.la_arm(cap_mask=1)
+    bus.step(1050)
+    d.la_stop()
+    period = pcd.eth_nlp_period(*pcd.eth_nlp_counts(300))
+    periods = bs._nlp_periods(d.rle_decode(d.la_read()))
+    assert len(periods) >= 2 and set(periods) == {period}
+    # Unequal release times must not change the rising-edge interval.
+    assert bs._nlp_periods([(0, None), (1, 7), (0, 62), (1, 640000 - 62),
+                            (0, 61), (1, 640000 - 61)]) == [640000, 640000]
+
+
+def test_external_arp_waits_for_valid_request_and_resets(monkeypatch):
+    from unittest.mock import Mock
+
+    bus = DirectBus(lambda _: 0)
+    bench = bs.Bench(drv=DirectDriver(bus), wait_us=lambda us: bus.step(40 * us))
+    bench.reset = Mock(side_effect=lambda: bus.m.step(1, 0, 0))
+    request = pcd.arp_request(bs.ETH_HOST_MAC, bs.ETH_HOST_IP, bs.ETH_DUT_IP)
+    other = pcd.arp_request(bs.ETH_HOST_MAC, bs.ETH_HOST_IP, bs.ETH_HOST_IP)
+
+    def peer(message):
+        if not message.startswith("Listening"):
+            return
+        for body, corrupt in [(request, 1), (other, 0), (request, 0)]:
+            frame = body + (zlib.crc32(body) ^ corrupt).to_bytes(4, "little")
+            levels = bs.eth_halfcells(bs.ETH_PREAMBLE + frame) + [1] * 6 + [0] * 186
+            start = bus.clk
+            bus.line = lambda clk: levels[(clk - start) // 2] << pcd.ETH_RD
+            bus.step(2 * len(levels))
+            bus.line = lambda _: 0
+
+    bench.log = peer
+    monkeypatch.setattr(bs, "_now_us", lambda: bus.clk // 40)
+    assert bs.external_arp(bench) == pcd.arp_reply(request, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    assert bench.reset.call_count == 2
+    bench.log = lambda _: None
+    with pytest.raises(OSError, match="no valid ARP"):
+        bs.external_arp(bench, timeout_us=10)
+    assert bench.reset.call_count == 4
 
 
 def test_eth_codec_and_la_decode_against_eth_firmware_on_iss():
@@ -460,6 +539,7 @@ def test_eth_codec_and_la_decode_against_eth_firmware_on_iss():
     bus.step(2 * len(rd["halves"]) + 20)
     got, crc_ok = trx.poll_rx()
     assert crc_ok and got == frame
+    trx.stop_rx()
 
     d.la_arm(presc=0, trig_mode=2, trig_flag=pcd.ETH_FLAG_TRIG, post=0,
              cap_mask=1 << pcd.ETH_TD)
@@ -487,17 +567,18 @@ def test_eth_codec_and_la_decode_against_eth_firmware_on_iss():
 
 
 # ====================================================================== RTL lint
-def test_fpga_rtl_lints_clean_with_verilator_and_icarus(tmp_path):
+@pytest.mark.parametrize("flags", [[], ["-DPC_MRX_DDR", "-DPC_FPGA_IMEM"]])
+def test_fpga_rtl_lints_clean_with_verilator_and_icarus(tmp_path, flags):
     sources = FPGA_SOURCES + CORE_SOURCES
     v = subprocess.run([tool("verilator"), "--lint-only", "-Wall", "-I" + str(ROOT / "src"),
-                        "--top-module", "tang25k_top", *sources], capture_output=True, text=True)
+                        *flags, "--top-module", "tang25k_top", *sources], capture_output=True, text=True)
     assert v.returncode == 0 and "%Warning" not in v.stderr and "%Error" not in v.stderr, v.stderr
     i = subprocess.run([tool("iverilog"), "-g2012", "-Wall", "-I", str(ROOT / "src"),
-                        "-s", "tang25k_top", "-o", str(tmp_path / "top.vvp"), *sources],
+                        *flags, "-s", "tang25k_top", "-o", str(tmp_path / "top.vvp"), *sources],
                        capture_output=True, text=True)
     assert i.returncode == 0 and not i.stdout.strip() and not i.stderr.strip(), i.stderr
     v = subprocess.run([tool("verilator"), "--lint-only", "-Wall", "-I" + str(ROOT / "src"),
-                        "--top-module", "tt_um_adamblumoff_protocore", str(SHIM), *CORE_SOURCES],
+                        *flags, "--top-module", "tt_um_adamblumoff_protocore", str(SHIM), *CORE_SOURCES],
                        capture_output=True, text=True)
     assert v.returncode == 0 and "%Warning" not in v.stderr, v.stderr
 
@@ -653,7 +734,8 @@ endmodule
 """
 
 
-def test_core_with_sram_shim_runs_stage3_in_lockstep_with_iss(tmp_path):
+@pytest.mark.parametrize("defines", [(), ("PC_MRX_DDR", "PC_FPGA_IMEM")])
+def test_core_with_sram_shim_runs_stage3_in_lockstep_with_iss(tmp_path, defines):
     """tt_um_adamblumoff_protocore + sram_fpga_shim.v (the FPGA netlist's RTL) replays the
     whole of stage 3 (pin-level SPI, SRAM mailbox bursts on both banks, DMA-A/B, CRC-32
     append + residue, RLE logic analyzer on bank 1) cycle for cycle against the ISS."""
@@ -661,10 +743,66 @@ def test_core_with_sram_shim_runs_stage3_in_lockstep_with_iss(tmp_path):
     board.rst_n = 0                                    # the RTL starts in reset, too
     res = bs.stage3_dma_crc_la(board.bench())
     assert res.passed
+    _check_lockstep(board, tmp_path, defines)
+
+
+def _check_lockstep(board, tmp_path, defines=()):
     (tmp_path / "vectors.mem").write_text("\n".join(board.vectors))
     (tmp_path / "tb.v").write_text(LOCKSTEP_TB.replace("COUNT", str(len(board.vectors))))
-    out = _vvp(tmp_path, "lockstep", [str(tmp_path / "tb.v"), str(SHIM), *CORE_SOURCES])
+    out = _vvp(tmp_path, "lockstep", [str(tmp_path / "tb.v"), str(SHIM), *CORE_SOURCES], defines)
     assert "PASS %d cycles" % len(board.vectors) in out
+
+
+def test_block_fetch_follows_bank_and_pc_changes(tmp_path):
+    # Compare each synchronous bank output with a shadow asynchronous
+    # read on every cycle. Include a live write collision at a looping PC.
+    tb = r"""
+`timescale 1ns/1ps
+module fetch_test;
+  reg clk=0, rst_n=0;
+  integer i;
+  protocore_top dut(.clk(clk), .rst_n(rst_n), .ui_in(8'h01), .uio_in(8'd0),
+                    .s0_dout(16'd0), .s1_dout(16'd0));
+  task tick(input [6:0] addr, input [15:0] data);
+    begin
+      force dut.reg_wr_en = 1;
+      force dut.reg_addr = addr;
+      force dut.reg_wdata = data;
+      #1; clk=1; #1; clk=0; #1;
+    end
+  endtask
+  genvar k;
+  generate for (k=0; k<4; k=k+1) begin: bank
+    wire [4:0] pc = dut.pc_all[6*k +: 5];
+    wire [4:0] owner;
+    if (k%2) assign owner = dut.sys_cfg[1+k/2] ? dut.pc_all[6*(k-1) +: 5] : pc;
+    else assign owner = pc;
+    wire [4:0] addr = dut.bank_busy[k] ? owner : dut.imem_addr[4:0];
+    always @(negedge clk) if (rst_n && dut.bank_q_all[16*k +: 16] !== dut.g_eng[k].mem[addr])
+      $fatal(1, "FAIL bank %0d address %0d", k, addr);
+  end endgenerate
+  initial begin
+    tick(0,0); tick(0,0); rst_n=1;
+    tick(3,0);
+    for (i=0;i<32;i=i+1) tick(4,16'h0000);
+    tick(0,16'hff);
+    tick(3,0); tick(4,16'h0001); tick(3,1);
+    tick(12,0);
+    for (i=0;i<128;i=i+1) tick(4,(i*7+9) & 31);
+    tick(17,16'h0fdf); tick(49,16'h0fdf);
+    tick(12,6); tick(0,16'hf5);
+    repeat(24) tick(127,0);
+    tick(12,2); tick(0,16'hfd);
+    tick(12,4); tick(0,16'hf7);
+    tick(0,0); tick(12,0);
+    for (i=0;i<128;i=i+1) tick(3,i);
+    $display("PASS block RAM fetch");
+    $finish;
+  end
+endmodule
+"""
+    (tmp_path / "fetch.v").write_text(tb)
+    _vvp(tmp_path, "fetch_test", [str(tmp_path / "fetch.v"), *CORE_SOURCES], ("PC_FPGA_IMEM",))
 
 
 # ====================================================================== Tang 25K top
@@ -795,7 +933,7 @@ def test_deploy_script_copies_the_four_files_then_runs_a_stage(tmp_path):
     fake = tmp_path / "mpremote"
     fake.write_text('#!/bin/sh\nfor a in "$@"; do printf "%s|" "$a"; done; echo\n')
     fake.chmod(0o755)
-    run = subprocess.run([str(ROOT / "tools" / "deploy_pico2.sh"), "--stage", "3", "--port", "X"],
+    run = subprocess.run([str(ROOT / "tools" / "deploy_pico2.sh"), "--stage", "3", "--alt-pins", "--port", "X"],
                          env=dict(os.environ, MPREMOTE=str(fake)), capture_output=True,
                          text=True, check=True)
     copy, copied, call = run.stdout.split("\n", 2)
@@ -804,6 +942,7 @@ def test_deploy_script_copies_the_four_files_then_runs_a_stage(tmp_path):
     assert copy.split("|")[:2] == ["connect", "X"]
     assert [a for a in copy.split("|") if a.startswith(":")] == [":" + f for f in files]
     assert call.startswith("connect|X|soft-reset|+|exec|import bench_suite")
+    assert "bench_suite.use_alt_pins()" in call
     assert "STAGES['3']().passed" in call
     bad = subprocess.run([str(ROOT / "tools" / "deploy_pico2.sh"), "--stage", "5"],
                          env=dict(os.environ, MPREMOTE=str(fake)), capture_output=True)
@@ -817,3 +956,602 @@ def test_board_files_compile_with_mpy_cross(tmp_path):
     for name in ("isa_constants", "rp2350_driver", "bench_firmware", "bench_suite"):
         subprocess.run([mpy, "-march=armv7emsp", "-o", str(tmp_path / (name + ".mpy")),
                         str(ROOT / "tools" / (name + ".py"))], check=True)
+
+
+def test_usb_rejects_malformed_replies():
+    ack = bs.usb_handshake("ACK")
+    symbols = bs.usb_line(ack)
+    body, eop = symbols[:-3], symbols[-3:]
+    # An ACK's EOP starts in a fresh word. Never accept just a prefix.
+    for wire in (body + [bs.USB_SE0, bs.USB_J], body + [bs.USB_J] + eop,
+                 body + [bs.USB_SE0] * 2 + [bs.USB_K], body + [3] + eop,
+                 bs.usb_line(ack + b"\x00"), bs.usb_line(bs.usb_token("IN", 0)),
+                 bs.usb_line(bs.usb_data("DATA0", bytes(9)))):
+        assert "error" in bs.usb_decode(bs.usb_rx_words(3, wire))
+    data = bs.usb_data("DATA1", b"hello")
+    bad = data[:-1] + bytes([data[-1] ^ 1])
+    for packet, count in ((bad, 3), (data, 0), (data, 25)):
+        reply = bs.usb_decode(bs.usb_rx_words(count, bs.usb_line(packet)))
+        assert not bs._usb_ok(reply, "DATA1", b"hello")
+    # A lone SE0 in either of the final slots cannot establish the full EOP.
+    for slot in (14, 15):
+        word = bs.usb_rx_words(3, [bs.USB_J] * slot + eop)[1]
+        assert bs._has_se0(word) and not bs._has_se0(word, 2)
+
+
+@pytest.mark.parametrize("divider", [1, 2, 8])
+def test_spi_report_matches_sck_at_the_pads(divider):
+    bus = DirectBus(lambda _: 0)
+    d = DirectDriver(bus)
+    bs._load(d, 0, fw.program("spi_master"), clkdiv=divider, in_base=2, sideset_pin=1)
+    d.enable(0, restart=True)
+    assert d.put(0, 0xA5)
+    bus.step(80 * divider)
+    rises = [i for i in range(1, len(bus.trace))
+             if bus.trace[i][1] & 2 and not bus.trace[i - 1][1] & 2]
+    assert len(rises) == 8
+    assert {b - a for a, b in zip(rises, rises[1:])} == {8 * divider}
+    assert bs.spi_hz(divider) == 5_000_000 // divider
+
+
+@pytest.mark.parametrize("use_queue", [False, True])
+def test_eth_late_boundary_and_rearm_in_lockstep(tmp_path, use_queue):
+    board = IssBoard(record=True)
+    board.rst_n = 0
+    bench = board.bench()
+    bench.reset()
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(bench.drv, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx.start(use_queue=use_queue)
+    assert trx.queued == use_queue
+    body = pcd.arp_request(bs.ETH_HOST_MAC, bs.ETH_HOST_IP, bs.ETH_DUT_IP)
+    good = body + zlib.crc32(body).to_bytes(4, "little")
+    bad = good[:-1] + bytes([good[-1] ^ 1])
+    # At +100 ppm the edge at half-cell 162 slips one clock. The original
+    # DPLL locked onto a boundary and returned only six bytes.
+    cases = [(good, 100, "SM2 software CRC"), (bad, 0, None), (good, 0, "SM1 hardware CRC")]
+    for index, (frame, ppm, source) in enumerate(cases):
+        if index:
+            trx.arm_rx()
+        assert trx.poll_rx() is None
+        board.clock(41)
+        prev = 1
+        for k, level in enumerate(bs.eth_halfcells(bs.ETH_PREAMBLE + frame) + [1] * 6, 1):
+            end = math.ceil(0.9677 + 2 * k * (1 + ppm / 1e6))
+            board.clock(end - prev, rd=level)
+            prev = end
+        board.clock(80)
+        assert trx.poll_rx() == (frame, source is not None)
+        assert trx.rx_source == ("MRX hardware CRC" if use_queue and source else source)
+        assert not trx.tx_done(), "DMA-A RX completion is not a transmit completion"
+        assert not bench.drv.read_reg(G["EVT_REG"]) & (1 << isa.EVENTS["DMA_A_DONE"])
+        assert trx.poll_rx() is None
+    # Tang 25K, 2026-12-11. RD run lengths in 40 MHz clocks starting at
+    # the first rise. Both old DPLL windows lost this valid frame (10/0
+    # bytes). The on-chip analyzer only held the prefix, so model the tail.
+    measured = (
+        "4444444444444435353535353535353535353535344445353535344535353522"
+        "2213131322131322222222221313131313131313131313131313131313131313"
+        "2222131313131313131313131313131335331313131313131313131313131313"
+        "13131313131313131313131313131315131313133423131313342312431314"
+    )
+    captured = bytearray(body)
+    captured[47] = 0xA5
+    frame = bytes(captured) + bytes.fromhex("59a8e912")  # wire FCS from DL16
+    ideal = bs.runs(bs.eth_halfcells(bs.ETH_PREAMBLE + frame) + [1] * 6)[1:]
+    trx.arm_rx()
+    board.clock(5, rd=1)  # isolated link pulse must not commit either DMA
+    board.clock(42)
+    assert trx.poll_rx() is None
+    for i, (_, halves) in enumerate(ideal):
+        ticks = int(measured[i]) if i < len(measured) else 2 * halves
+        board.clock(ticks, rd=1 - i % 2)
+    board.clock(80)
+    assert trx.poll_rx() == (frame, True)
+
+    trx.arm_rx()
+    trx.send(body)
+    board.clock(3000)
+    assert trx.tx_done() and trx.poll_rx() is None
+    _check_lockstep(board, tmp_path)
+
+
+def test_eth_rx_length_and_drift():
+    bus = DirectBus(lambda _: 0)
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(DirectDriver(bus), programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx.start()
+    for size, phase, ppm in ((65, 0.95, 100), (256, 0.35, -100), (256, 0.75, 100),
+                             (63, 0.5, 0), (257, 0.5, 0)):
+        body = bytes(range(size - 4))
+        frame = body + zlib.crc32(body).to_bytes(4, "little")
+        trx.arm_rx()
+        levels = bs.eth_halfcells(bs.ETH_PREAMBLE + frame) + [1] * 6
+        start = bus.clk + 10
+        period = 2 * (1 + ppm / 1e6)
+
+        def rd(clk):
+            i = math.floor((clk - start - phase) / period)
+            return levels[i] << pcd.ETH_RD if 0 <= i < len(levels) else 0
+
+        bus.line = rd
+        bus.step(math.ceil(len(levels) * period) + 100)
+        result = trx.poll_rx()
+        if 64 <= size <= 256:
+            assert result == (frame, True)
+        else:
+            assert result is not None and not result[1]
+
+
+def _rx_frame(size, seq):
+    body = bytes((seq + i * 37) & 255 for i in range(size - 4))
+    return body + zlib.crc32(body).to_bytes(4, "little")
+
+
+def test_eth_queue_min_gap_wrap_and_overrun_in_lockstep(tmp_path):
+    board = IssBoard(record=True)
+    board.rst_n = 0
+    bench = board.bench()
+    bench.reset()
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(bench.drv, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx.start()
+    assert trx.queued and bench.drv.read_reg(G["CTRL"]) == 1
+
+    def burst(frames):
+        for frame in frames:
+            for level, count in bs.runs(bs.eth_halfcells(bs.ETH_PREAMBLE + frame)):
+                board.clock(2 * count, rd=level)
+            board.clock(12, rd=1)
+            board.clock(372)  # 96 bit periods total, FCS to next preamble
+
+    frames = [_rx_frame(64, i) for i in range(9)]
+    burst(frames)
+    assert trx.rx_stats() == (9, 0, 1)
+    trx.arm_rx()  # idempotent even with unread frames
+    for frame in frames[:7]:
+        assert trx.poll_rx() == (frame, True)
+    # Seven free blocks. The first three frames fit exactly. A long
+    # fourth input must leave the oldest unread descriptor intact.
+    mixed = [_rx_frame(n, i) for i, n in enumerate((65, 129, 127, 256))]
+    burst(mixed)
+    for frame in [frames[7], *mixed[:3]]:
+        assert trx.poll_rx() == (frame, True)
+    assert trx.poll_rx() is None
+    assert trx.rx_stats() == (13, 0, 2)
+    # Tail at block 7. This packet crosses the bank boundary.
+    long = [_rx_frame(256, i) for i in (12, 13)]
+    burst(long)
+    assert [trx.poll_rx() for _ in long] == [(f, True) for f in long]
+    # A valid 256-byte prefix must never pass as an intact oversized frame.
+    burst([long[0] + b"X", frames[0]])
+    assert trx.poll_rx() == (long[0], False)
+    assert trx.poll_rx() == (frames[0], True)
+    assert trx.rx_stats() == (16, 1, 2)
+    trx.stop_rx()
+    assert trx.rx_stats() == (0, 0, 0)
+    _check_lockstep(board, tmp_path)
+
+
+def test_eth_captured_early_transitions_in_lockstep(tmp_path):
+    # Tang 25K, Pico at 140.4 MHz with PIO divider 1797/256. SM2 and SM3
+    # sampled alternate clocks after WAIT detected the first rising edge.
+    # Each line holds the trial, original rejected bytes and packed samples.
+    lines = (ROOT / "tests_py/data/ethernet_140mhz.txt").read_text().splitlines()
+    frame = bytes.fromhex(lines[0])
+    assert zlib.crc32(frame) == 0x2144DF1C
+    board = IssBoard(record=True)
+    board.rst_n = 0
+    bench = board.bench()
+    bench.reset()
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(bench.drv, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    for early in (False, True):
+        trx.start(prefer_early=early)
+        for row in lines[1:]:
+            trial, rejected, samples = row.split()
+            board.clock(1, rd=1)
+            for byte in bytes.fromhex(samples):
+                for i in range(8):
+                    board.clock(1, rd=byte >> i & 1)
+            want = frame if early else bytes.fromhex(rejected)
+            assert trx.poll_rx() == (want, early), trial
+        assert trx.rx_stats() == ((5, 0, 0) if early else (0, 5, 0))
+    _check_lockstep(board, tmp_path)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_ddr_failure_driver(wrapped):
+    from unittest.mock import Mock
+
+    drv = Mock()
+    trx = pcd.Eth10BaseTTrx(drv, {}, b"", b"")
+    regs = {0x77: 0}
+    drv.read_reg.side_effect = regs.__getitem__
+    with pytest.raises(RuntimeError, match="recorder unavailable"):
+        trx.rx_failure()
+    regs.update({0x77: 0xdd01, 0x70: 0xd000})
+    assert trx.rx_failure() is None
+    regs.update({0x70: 0xda68 | (0x400 if wrapped else 0), 0x71: 256,
+                 0x72: 0x4567, 0x73: 0x89ab, 0x74: 123, 0x75: 77})
+    start = 77 if wrapped else 0
+    words = [(start + i) % 2048 for i in range(2048 if wrapped else 77)]
+    stream = iter(words)
+    drv.read_burst.side_effect = lambda addr, length: [next(stream) for _ in range(length)]
+    result = trx.rx_failure()
+    drv.write_reg.assert_called_once_with(0x75, start)
+    assert all(call.args[0] == 0x76 for call in drv.read_burst.call_args_list)
+    assert result.pop("samples") == bs.le_bytes(words, len(words) * 2)
+    assert result == dict(length=256, crc=0x89ab4567, good_before=123, filtered=True,
+                          missed=False, end_level=1, trailing_bits=1, errors=["crc"])
+
+
+DDR_TB = r"""
+`timescale 1ns / 1ps
+module dual_edge;
+  reg clk = 0, rst_n = 0, arm = 0;
+  reg [1:0] samples [0:COUNT-1];
+  reg [1:0] pair = 0;
+  wire [7:0] octet;
+  wire [15:0] good, bad, debug;
+  wire [31:0] residue;
+  reg [2:0] addr = 0;
+  reg advance = 0;
+  wire init, feed, match;
+  integer i;
+  manchester_rx rx(.clk(clk), .rst_n(rst_n), .en(1'b1),
+      .pins({6'd0, pair[0], 1'b0}), .pins_fall({6'd0, pair[1], 1'b0}),
+      .crc_value(residue), .debug_addr(addr), .debug_data(debug),
+      .trace_seek(1'b0), .trace_next(advance),
+      .wr_ctrl(arm), .wr_type(1'b0), .pop(1'b0), .wdata(16'hCONTROL),
+      .init_crc(init), .feed_crc(feed), .octet(octet), .crc_match(match),
+      .good(good), .bad(bad), .slot(1'b1));
+  crc32_unit crc(.clk(clk), .rst_n(rst_n), .wr_ctrl(1'b0), .wr_poly_lo(1'b0),
+      .wr_poly_hi(1'b0), .wr_res_lo(1'b0), .wr_res_hi(1'b0), .wdata(16'd0),
+      .dma_init(init), .feed(feed), .feed_byte(octet), .match(match), .val(residue));
+  always @(posedge clk) if (feed) $write("%02h", octet);
+  task step; begin #1; clk=1; #1; clk=0; end endtask
+  initial begin
+    $readmemh("pairs.hex", samples);
+    step; step; rst_n=1; arm=1; step; arm=0;
+    for (i=0; i<COUNT; i=i+1) begin pair=samples[i]; step; end
+    pair=0; repeat (64) step;
+    $display(" %0d %0d PASS", good, bad);
+    for (i=0; i<6; i=i+1) begin addr=i; #1; $write("%04h ",debug); end
+    $display("");
+    addr=6;
+    for (i=0; i<2048; i=i+1) begin
+      #1; $write("%04h",debug); advance=1; step; advance=0; step;
+    end
+    $display(""); addr=0; arm=1; step;
+    if (debug !== 16'hd000) $display("FAIL rearm");
+    $finish;
+  end
+endmodule
+"""
+
+
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("phase", [0, 1])
+def test_eth_dual_edge_captures(tmp_path, early, phase):
+    # Each row is Pico Hz, the transmitted bytes, and a simultaneous capture
+    # of rising/falling samples, LSB first. The last input has a bad FCS.
+    rows = (ROOT / "tests_py/data/ethernet_ddr.txt").read_text().splitlines()
+    expected = bytearray()
+    # Offset by one half clock to exercise both midpoint paths with
+    # identical transitions. Pad the final pair with idle if necessary.
+    samples = [0] * phase
+    for row in rows:
+        hz, frame, packed = row.split()
+        data = bytes.fromhex(frame)
+        assert (zlib.crc32(data) == 0x2144DF1C) == (hz != "120000000")
+        expected.extend(data)
+        samples.extend(byte >> bit & 1 for byte in bytes.fromhex(packed) for bit in range(8))
+        samples.extend([0] * 768)
+    samples.extend([0] * phase)
+    out = _run_ddr(tmp_path, samples, "d515" if early else "d511")
+    assert out.splitlines()[0].split() == [expected.hex(), "2", "1", "PASS"]
+
+
+def _run_ddr(tmp_path, samples, control):
+    pairs = [r | (f << 1) for r, f in zip(samples[::2], samples[1::2])]
+    (tmp_path / "pairs.hex").write_text("".join(f"{v}\n" for v in pairs))
+    tb = tmp_path / "dual_edge.v"
+    tb.write_text(DDR_TB.replace("COUNT", str(len(pairs))).replace("CONTROL", control))
+    sources = [str(tb), str(ROOT / "src/manchester_rx.v"), str(ROOT / "src/crc32_unit.v")]
+    return _vvp(tmp_path, "dual_edge", sources, defines=("PC_MRX_DDR",))
+
+
+@pytest.mark.parametrize("size, error", [(64, 8), (63, 1), (257, 2), (64, 4)])
+def test_ddr_first_invalid_even_when_filtered(tmp_path, size, error):
+    def waveform(frame, end=1):
+        return [level for level in bs.eth_halfcells(bs.ETH_PREAMBLE + frame) for _ in range(4)] + [end]*32
+
+    first = bytearray(_rx_frame(size, 42))
+    if error == 8:
+        first[-1] ^= 1
+    # Start late enough to wrap RAM. A second, different error must not
+    # replace the original, and data reception continues after the trigger.
+    bad = waveform(first, 0 if error == 4 else 1)
+    samples = [0]*33000 + waveform(_rx_frame(64, 1)) + [0]*256 + bad + [0]*256
+    end = len(samples) - 256
+    samples += waveform(_rx_frame(60, 7)) + [0]*256 + waveform(_rx_frame(80, 2))
+    lines = _run_ddr(tmp_path, samples, "d513").splitlines()
+    assert lines[0].endswith(" 2 2 PASS")
+    status, count, low, high, good, cursor = (int(x, 16) for x in lines[1].split())
+    assert status & 0xfc2f == 0xdc20 | error
+    assert count == min(size, 256) and good == 1
+    assert low | high << 16 == zlib.crc32(first) ^ 0xffffffff
+    words = bytes.fromhex(lines[2])
+    assert len(words) == 4096
+    words = words[cursor*2:] + words[:cursor*2]
+    history = [byte >> bit & 1 for i in range(0, len(words), 2)
+               for byte in words[i:i+2][::-1] for bit in range(8)]
+    # Recording ends on the last complete word before the trigger.
+    assert any(samples[i-len(history):i] == history for i in range(end-24, end+9, 2))
+
+
+def test_ddr_replay_single_sample_error(tmp_path):
+    # Tang 25K, GP17 -> G10. Last frame of the first-failure trace,
+    # starting on a rising clock 29 samples before the first rising midpoint.
+    ref, packed = (ROOT / "tests_py/data/ethernet_ddr_glitch.txt").read_text().split()
+    frame = bytes.fromhex(ref)
+    samples = [v >> n & 1 for v in bytes.fromhex(packed) for n in range(8)]
+    ideal = [v for v in bs.eth_halfcells(bs.ETH_PREAMBLE + frame) for _ in range(4)]
+    assert [i for i, v in enumerate(ideal) if samples[25 + i] != v] == [682]
+    # Both timelines are identical except for one falling sample. Replay
+    # the measured one first, then restore only that sample in the copy.
+    lines = _run_ddr(tmp_path, samples, "d511").splitlines()
+    actual = bytearray(frame)
+    actual[2] ^= 0x20
+    assert lines[0].split() == [actual.hex(), "0", "1", "PASS"]
+    assert lines[1].split()[:4] == ["da08", "0040", "6b3c", "7108"]
+    samples[25 + 682] = 0
+    clean = _run_ddr(tmp_path, samples, "d511").splitlines()
+    assert clean[0].split() == [ref, "1", "0", "PASS"]
+    assert clean[1].startswith("d000 ")
+
+
+def test_eth_soak_captures_never_deliver_corruption_in_lockstep(tmp_path):
+    # Tang 25K diagnostic build, trigger on the first bad frame. Each row
+    # holds Pico Hz, the transmitted frame and 40 MHz synchronized RD samples
+    # (LSB first, starting 32 clocks before the first preamble edge).
+    rows = (ROOT / "tests_py/data/ethernet_soak.txt").read_text().splitlines()
+    assert [row.split()[0] for row in rows] == ["120000000", "99600000"]
+    board = IssBoard(record=True)
+    board.rst_n = 0
+    bench = board.bench()
+    bench.reset()
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(bench.drv, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    buf = bytearray(256)
+    for early in (False, True):
+        trx.start(prefer_early=early)
+        for row in rows:
+            hz, frame, samples = row.split()
+            expected = bytes.fromhex(frame)
+            assert zlib.crc32(expected) == 0x2144DF1C
+            for byte in bytes.fromhex(samples):
+                for bit in range(8):
+                    board.clock(rd=byte >> bit & 1)
+            board.clock(64)
+            n = trx.poll_rx_into(buf)
+            # Early sampling resolves the nominal capture. Allow future
+            # decoders to recover either frame, but never accept a wrong bit.
+            if buf == expected or (early and hz == "120000000"):
+                assert n == 256 and buf == expected
+            else:
+                assert n == -256 and zlib.crc32(buf) != 0x2144DF1C
+            assert trx.poll_rx_into(buf) is None
+        good, bad, drops = trx.rx_stats()
+        assert good + bad == 2 and drops == 0
+    _check_lockstep(board, tmp_path)
+
+
+def test_eth_filter_in_lockstep(tmp_path):
+    board = IssBoard(record=True)
+    board.rst_n = 0
+    bench = board.bench()
+    bench.reset()
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(bench.drv, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx.start(ethertype=0x0806)
+    bench.drv.write_reg(G["MRX_TYPE"], 0x0800)  # frozen while receiving
+    assert bench.drv.read_reg(G["MRX_TYPE"]) == 0x0806
+
+    def send(size, kind, corrupt=False):
+        body = bytearray(_rx_frame(size, kind & 255)[:-4])
+        body[12:14] = kind.to_bytes(2, "big")
+        frame = bytes(body) + (zlib.crc32(body) ^ corrupt).to_bytes(4, "little")
+        for level, count in bs.runs(bs.eth_halfcells(bs.ETH_PREAMBLE + frame)):
+            board.clock(2 * count, rd=level)
+        board.clock(12, rd=1)
+        board.clock(372)
+        return frame
+
+    send(256, 0x0800)
+    assert trx.poll_rx() is None
+    first = send(65, 0x0806)
+    send(129, 0x8806)
+    second = send(256, 0x0806)
+    third = send(127, 0x0806, True)
+    send(64, 0x8100)  # full queue, unrelated traffic still counts as filtered
+    send(64, 0x0806)
+    assert trx.rx_stats() == (6, 1, 1) and trx.rx_filtered() == 3
+    assert [trx.poll_rx() for _ in range(4)] == [
+        (first, True), (second, True), (third, False), None]
+    trx.stop_rx()
+    assert trx.rx_filtered() == 0
+    trx.arm_rx()
+    send(64, 0x0800)
+    assert trx.poll_rx() is None and trx.rx_filtered() == 1
+    _check_lockstep(board, tmp_path)
+
+
+def test_eth_queue_into_mixed_sizes_and_retry():
+    board = IssBoard()
+    bench = board.bench()
+    bench.reset()
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(bench.drv, programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    buf = bytearray([0x53] * 256)
+    assert trx.poll_rx_into(buf) is None
+    trx.start()
+    assert trx.poll_rx_into(buf) is None
+
+    def send(frame):
+        for level, count in bs.runs(bs.eth_halfcells(bs.ETH_PREAMBLE + frame)):
+            board.clock(2 * count, rd=level)
+        board.clock(12, rd=1)
+        board.clock(372)
+
+    first = _rx_frame(65, 0)
+    send(first)
+    with pytest.raises(TypeError):
+        trx.poll_rx_into(bytes(256))
+    with pytest.raises(ValueError, match="too small"):
+        trx.poll_rx_into(bytearray(64))
+    assert board.cs_level == 1
+    assert trx.poll_rx_into(buf) == 65 and trx.rx_source == "MRX hardware CRC"
+    assert buf[:65] == first and buf[65:] == bytes([0x53] * 191)
+    views = trx._reader.views[67]
+    second = _rx_frame(256, 1)
+    send(second)
+    snapshot = trx.poll_rx()
+    bad = bytes(66)
+    send(bad)
+    assert trx.poll_rx_into(buf) == -66 and trx.rx_source is None
+    assert buf[:66] == bad and trx._reader.views[67] is views
+    send(second)
+    assert trx.poll_rx_into(buf) == 256 and buf == second
+    buf[0] ^= 1
+    assert snapshot == (second, True)
+    assert trx.poll_rx_into(buf) is None
+    assert trx.rx_stats() == (3, 1, 0)
+
+
+@pytest.mark.parametrize("into", [False, True])
+def test_eth_queue_read_failure_preserves_descriptor(monkeypatch, into):
+    board = IssBoard()
+    driver = board.bench().drv
+    reader = pcd._MRXReader(driver)
+    commands = []
+
+    def broken_transfer(tx, rx):
+        commands.append(tx[0])
+        if tx[0] == G["MRX_HEAD"]:
+            rx[:] = bytes([0, 0xe0, 64])
+        elif tx[0] == G["SRAM_DATA"]:
+            raise OSError("SPI read failed")
+
+    monkeypatch.setattr(reader, "transfer", broken_transfer)
+    with pytest.raises(OSError, match="SPI read failed"):
+        reader.read(bytearray(64) if into else None)
+    assert board.cs_level == 1 and G["MRX_HEAD"] | 128 not in commands
+
+
+def test_eth_queue_drain_during_arrival():
+    bus = DirectBus(lambda _: 0)
+    programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+    trx = pcd.Eth10BaseTTrx(DirectDriver(bus), programs, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx.start()
+    frames = [_rx_frame(64, i) for i in range(20)]
+    line = []
+    for frame in frames:
+        line += bs.eth_halfcells(bs.ETH_PREAMBLE + frame) + [1] * 6 + [0] * 186
+    start = bus.clk
+    bus.line = lambda clk, t=start: line[(clk - t) // 2] << pcd.ETH_RD if clk - t < 2 * len(line) else 0
+    buf = bytearray(64)
+    for i, frame in enumerate(frames):
+        # Begin each SRAM burst while the next frame is already on RD.
+        bus.step(start + 2688 + 100 - bus.clk)
+        if i % 2:
+            assert trx.poll_rx_into(buf) == 64 and buf == frame
+        else:
+            assert trx.poll_rx() == (frame, True)
+        start += 2688
+    assert trx.rx_stats() == (20, 0, 0)
+
+
+def test_tang_build_tracks_header_and_recipe_settings(tmp_path):
+    # Replace the expensive tools with a recorder that creates their outputs.
+    fake = tmp_path / 'tool'
+    fake.write_text('''#!/bin/sh
+set -eu
+echo "$1" >> steps
+case "$1" in
+  synth) touch build/synth.json ;;
+  pnr) echo "$*" > pnr.args; touch build/pnr.json ;;
+  pack) touch build/protocore_tang25k.fs ;;
+esac
+''')
+    fake.chmod(0o755)
+    target = tmp_path / 'fpga/tang25k'
+    shutil.copytree(FPGA, target, ignore=shutil.ignore_patterns('build'))
+    shutil.copytree(ROOT / 'src', tmp_path / 'src')
+
+    def steps(*args):
+        log = target / 'steps'
+        log.write_text('')
+        subprocess.run(['make', 'build', f'YOSYS={fake} synth', f'NEXTPNR={fake} pnr',
+                        f'GOWIN_PACK={fake} pack', f'PYTHON={fake} timing', *args], cwd=target, check=True)
+        return log.read_text().splitlines()
+
+    all_steps = ['synth', 'pnr', 'pack']
+    assert steps() == all_steps
+    assert steps() == []
+    assert steps('SEED=99') == ['pnr', 'pack']
+    assert steps('SEED=99', 'CRITEXP=4') == ['pnr', 'pack']
+    assert steps('ABC9_W=500') == all_steps
+    assert steps() == all_steps
+    assert steps('MRX_DDR=1') == ['synth', 'pnr', 'timing', 'pack']
+    args = (target / 'pnr.args').read_text()
+    assert '--seed 5 ' in args and '--placer-heap-beta 0.82 --tmg-ripup' in args
+    assert '--timing-allow-fail' not in args
+    assert '--sdf build/route.sdf' in args and '--detailed-timing-report' in args
+    assert steps('MRX_DDR=1') == []
+    assert steps('MRX_DDR=1', 'SEED=11') == ['pnr', 'timing', 'pack']
+    assert '--seed 11 ' in (target / 'pnr.args').read_text()
+    assert steps() == all_steps
+    assert '--placer-heap-beta' not in (target / 'pnr.args').read_text()
+    assert steps('-W', '../../src/isa_defs.vh') == all_steps
+
+
+@pytest.mark.parametrize('fault', [{'ovf': 1}, {'conflict': 1}, {'count': 257}])
+def test_eth_bad_dma_status_cannot_pass_crc(fault, monkeypatch):
+    d = DirectDriver(DirectBus(lambda _: 0))
+    trx = pcd.Eth10BaseTTrx(d, {}, bs.ETH_DUT_MAC, bs.ETH_DUT_IP)
+    trx._receiving = True
+    status = dict(done=1, count=64, ovf=0, conflict=0)
+    status.update(fault)
+    monkeypatch.setattr(d, 'dma_status', lambda channel: status)
+    monkeypatch.setattr(d, 'read_reg', lambda reg: 1 << isa.EVENTS['CRC32_OK'])
+    monkeypatch.setattr(d, 'sram_read', lambda *args: pytest.fail('invalid DMA buffer read'))
+    assert trx.poll_rx() == (b'', False)
+    assert trx.rx_source is None
+
+
+def test_uart_checks_tx_even_if_rx_loses_bytes(monkeypatch):
+    from unittest.mock import Mock
+
+    bench = Mock()
+    result = bs.Results('UART', bench)
+    peer = Mock()
+    fifo = []
+    peer.rx_fifo.side_effect = lambda: len(fifo)
+    peer.get.side_effect = lambda: fifo.pop(0)
+
+    def put(sm, byte):
+        assert sm == 1 and len(fifo) < 8
+        fifo.append(byte << 24)
+        return True
+
+    bench.drv.put.side_effect = put
+    monkeypatch.setattr(bs, 'machine', Mock())
+    monkeypatch.setattr(bs, '_pio_programs', lambda: {'uart_rx': 'rx'})
+    monkeypatch.setattr(bs, '_sm', Mock(return_value=peer))
+    monkeypatch.setattr(bs, '_pio_close', Mock())
+    monkeypatch.setattr(bs, '_get_n', lambda *args: [])
+    bs._s2_uart(result, bench)
+    assert [(name, ok) for name, ok, _ in result.items] == [
+        ('uart.rx.1mbps', False), ('uart.tx.1mbps', True)]

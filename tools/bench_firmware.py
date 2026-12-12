@@ -129,10 +129,12 @@ PROGRAM_SETS = {
         'rx': Program(
             [
                 0x2080, 0x0506, 0x0700, 0x0506, 0x0501, 0x0000, 0x4001, 0xC001,
-                0xA0A3, 0x0700, 0x0000,
+                0xA0A3, 0x0700, 0x0000, 0x27E0, 0x0010, 0x26E0, 0x0010, 0x05D1,
+                0x05CF, 0x4201, 0x0011, 0xE069, 0x20E0, 0x20F0, 0x0713, 0x0517,
+                0x0517, 0x0517, 0x0517, 0x0517, 0x0517, 0xC001, 0xC003, 0x001F,
             ],
-            origin=0, wrap_bot=0, wrap_top=10,
-            labels={'c': 1, 'data': 6, 'w': 0},
+            origin=0, wrap_bot=0, wrap_top=31,
+            labels={'again': 16, 'bits': 17, 'c': 1, 'data': 6, 'early': 13, 'eof': 7, 'guard': 19, 'hunt': 15, 'late': 11, 'park': 31, 'w': 0, 'watch': 23},
         ),
         'tx': Program(
             [
@@ -142,7 +144,7 @@ PROGRAM_SETS = {
                 0x0216, 0xE100, 0xE101, 0xE100, 0x6111, 0xE700, 0xE300, 0xE020,
             ],
             origin=0, wrap_bot=0, wrap_top=31,
-            labels={'frame': 18, 'idle': 0, 'mid': 3, 'outer': 5, 'pay': 28, 'pre': 22, 'tmo': 10, 'zdec': 16},
+            labels={'frame': 18, 'idle': 0, 'mid': 3, 'nlp': 13, 'outer': 5, 'pay': 28, 'pre': 22, 'tmo': 10, 'zdec': 16},
         ),
     },
     'usb_ls_device': {

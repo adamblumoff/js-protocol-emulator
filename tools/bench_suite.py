@@ -58,22 +58,22 @@ PIN_SCK, PIN_MOSI, PIN_MISO, PIN_CS, PIN_RST_N, PIN_IRQ = 2, 3, 4, 5, 6, 7
 PEER_PINS = (8, 9, 10, 11, 12, 13, 14, 15)       # uio[0..7]
 SPI_ID = 0
 SPI_BAUD = 4_000_000     # mode 0, MSB first: 5 chip clocks per half SCK (>= 3 required)
-UART_ID = 1              # UART1: TX GP8, RX GP9 (stage 2)
-UART_UNUSED_RX = 21      # spare RX pin during stage 2 bridge (TX-only UART)
+UART_ID = 1              # UART1 TX GP8, PIO RX GP9 (stage 2)
+UART_UNUSED_RX = 21      # spare RX pin for hardware UART TX in stage 2
 UART_BAUD = 1_000_000
 
 
 def use_alt_pins():
-    """Remap uio[0..3] from GP8..GP11 to GP16..GP19 (UART0 on GP16/GP17, spare RX GP1)."""
+    """Remap uio[0..3] from GP8..GP11 to GP16..GP19 (UART0 TX GP16, PIO RX GP17, spare RX GP1)."""
     global PEER_PINS, UART_ID, UART_UNUSED_RX
     PEER_PINS = (16, 17, 18, 19, 12, 13, 14, 15)
     UART_ID = 0
     UART_UNUSED_RX = 1
 
 # PIO state machine ids (RP2350: PIO0 = 0..3, PIO1 = 4..7, PIO2 = 8..11)
-SM_PEER = 0              # stage 2 peer (SPI target, I2C target, PS/2 device)
+SM_PEER = 0              # stage 2 peer (UART RX, SPI target, I2C target, PS/2 device)
 SM_USB_TX, SM_USB_RX = 0, 1
-SM_ETH_TX, SM_ETH_RX, SM_ETH_METER, SM_ETH_CAL = 4, 5, 6, 7
+SM_ETH_TX, SM_ETH_RX = 4, 5
 _PIO_BASE = (0x50200000, 0x50300000, 0x50400000)
 
 G = isa.GLOBAL_REGS
@@ -98,14 +98,7 @@ def _sleep_us(us):
         time.sleep(us / 1000000)
 
 
-def crc32(data, crc=0):
-    """IEEE 802.3 CRC-32 (zlib.crc32), bitwise: MicroPython has no zlib.crc32."""
-    crc ^= 0xFFFFFFFF
-    for b in data:
-        crc ^= b
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
-    return crc ^ 0xFFFFFFFF
+crc32 = pcd.crc32
 
 
 def le_words(data):
@@ -204,6 +197,24 @@ class Bench:
         self.wait_us(100)
         self.rst.value(1)
         self.wait_us(100)
+
+    def try_fast_spi(self):
+        """On the 120 MHz Pico bench, enable 4.8 MHz only after readback checks."""
+        self.need_hw()
+        if machine.freq() != 120_000_000:
+            raise ValueError("fast SPI requires the 120 MHz bench profile")
+        passed = False
+        try:
+            self.spi.init(baudrate=4_800_000)
+            for _ in range(32):
+                if (self.drv.read_reg(G["VERSION"]) != isa.VERSION or
+                        self.drv.read_reg(G["CAPABILITY"]) != isa.CAPABILITY):
+                    return False
+            passed = True
+            return True
+        finally:
+            if not passed:
+                self.spi.init(baudrate=SPI_BAUD)
 
     def release_peers(self, pull=None):
         """Peer GPIOs back to plain inputs (no PIO/UART function); discharge first for RP2350-E9."""
@@ -401,6 +412,25 @@ def _pio_programs():
         raise OSError("rp2 module not available")
     P = rp2.PIO
 
+    # Sample the actual RX wire independently of the Pico UART pin mux. Wait
+    # for idle, centre data bit 0 at cycle 12, then sample every 8 cycles.
+    @rp2.asm_pio(in_shiftdir=P.SHIFT_RIGHT, fifo_join=P.JOIN_RX)
+    def uart_rx():
+        label("idle")
+        wait(1, pin, 0)
+        label("start")
+        wait(0, pin, 0)
+        set(x, 7) [10]
+        label("data")
+        in_(pins, 1)
+        jmp(x_dec, "data") [6]
+        jmp(pin, "stop")
+        mov(isr, null)               # framing error, drop this byte
+        jmp("idle")
+        label("stop")
+        push(block)
+        jmp("start")
+
     # SPI target, MSB first, no CS. in_base = MOSI, in_base + 1 = SCK, out_base = MISO.
     # The next MISO bit goes out right after each sampling edge (the controller samples
     # MISO at its own sampling edge, through a synchroniser), and before the first edge.
@@ -518,41 +548,9 @@ def _pio_programs():
         in_(pins, 1)
         wrap()
 
-    # Pulse meter: pushes (high count, low count) per pulse in 2-cycle units.
-    # in_base = jmp_pin = the measured pin.
-    @rp2.asm_pio()
-    def pulse_meter():
-        wait(0, pin, 0)
-        wait(1, pin, 0)
-        wrap_target()
-        mov(x, invert(null))
-        label("hi")
-        jmp(x_dec, "h2")
-        label("h2")
-        jmp(pin, "hi")
-        mov(isr, invert(x))
-        push(noblock)
-        mov(x, invert(null))
-        label("lo")
-        jmp(pin, "rise")
-        jmp(x_dec, "lo")
-        label("rise")
-        mov(isr, invert(x))
-        push(noblock)
-        wrap()
-
-    # Calibration pulse: one 12-cycle (100 ns at 120 MHz) drive-high per TX word, then
-    # release, exactly like the ProtoCore NLP (driven high, then released to the pull-down).
-    @rp2.asm_pio(set_init=P.IN_LOW)
-    def cal_pulse():
-        pull(block)
-        set(pins, 1)
-        set(pindirs, 1) [11]
-        set(pindirs, 0)
-
-    _PIO.update(spi_rise=spi_rise, spi_fall=spi_fall, i2c_target=i2c_target,
+    _PIO.update(uart_rx=uart_rx, spi_rise=spi_rise, spi_fall=spi_fall, i2c_target=i2c_target,
                 ps2_device=ps2_device, usb_tx=usb_tx, usb_rx=usb_rx, eth_tx=eth_tx,
-                eth_sampler=eth_sampler, pulse_meter=pulse_meter, cal_pulse=cal_pulse)
+                eth_sampler=eth_sampler)
     return _PIO
 
 
@@ -634,6 +632,11 @@ def ps2_frame(code, bad_parity=False):
     return sum(b << n for n, b in enumerate(bits))
 
 
+def spi_hz(clkdiv):
+    """spi_master.pasm spends four engine ticks on each half of SCK."""
+    return CHIP_HZ // (8 * max(1, clkdiv))
+
+
 def spi_mosi_edges(data, idle=0):
     """MOSI transitions of an MSB-first SPI stream that starts at `idle` and holds the
     last bit between bytes: [(byte index, bit index, new level)]."""
@@ -657,33 +660,35 @@ def _s2_uart(res, bench):
     d.write_reg(G["PIN_OWNER_LO"], 1 << 2)        # uio1 -> SM1
     p0, p1 = PEER_PINS[0], PEER_PINS[1]
     Pin(p1, Pin.IN, Pin.PULL_UP)
-    uart = machine.UART(UART_ID, baudrate=UART_BAUD, tx=Pin(p0), rx=Pin(p1), timeout=20,
-                        rxbuf=512)
+    uart = machine.UART(UART_ID, baudrate=UART_BAUD, tx=Pin(p0), rx=Pin(UART_UNUSED_RX))
+    sm = None
     try:
+        sm = _sm(SM_PEER, _pio_programs()["uart_rx"], 8 * UART_BAUD, in_base=p1, jmp_pin=p1)
         d.write_reg(G["CTRL"], 0x33)
         bench.wait_us(200)
-        while uart.any():
-            uart.read()
+        sm.active(1)
         rx, tx = bytearray(), bytearray()
         for i in range(0, len(UART_MESSAGE), 8):
             chunk = UART_MESSAGE[i:i + 8]
             uart.write(chunk)
-            part = _get_n(bench, 0, len(chunk))
-            rx.extend(part)
-            for b in part:
-                d.put(1, b)
-            bench.poll(lambda: uart.any() >= len(part), 20000, 50)
-            if uart.any():
-                tx.extend(uart.read(uart.any()))
+            rx.extend(_get_n(bench, 0, len(chunk)))
+            # Exercise TX even when RX lost data. Both FIFOs hold eight bytes.
+            for byte in chunk:
+                if not d.put(1, byte):
+                    raise OSError("SM1 TX FIFO full")
+            bench.poll(lambda: sm.rx_fifo() >= len(chunk), 20000, 50)
+            while sm.rx_fifo():
+                tx.append(sm.get() >> 24 & 255)
         res.check("uart.rx.1mbps", bytes(rx) == UART_MESSAGE,
                   "Pico TX GP%d -> uio0 -> SM0: %d/%d bytes %s" % (p0, len(rx), len(UART_MESSAGE),
                                                                "match" if bytes(rx) == UART_MESSAGE
                                                                else hexs(rx)))
         res.check("uart.tx.1mbps", bytes(tx) == UART_MESSAGE,
-                  "SM1 -> uio1 -> Pico RX GP%d: %d/%d bytes %s" % (p1, len(tx), len(UART_MESSAGE),
+                  "SM1 -> uio1 -> Pico PIO RX GP%d: %d/%d bytes %s" % (p1, len(tx), len(UART_MESSAGE),
                                                                "match" if bytes(tx) == UART_MESSAGE
                                                                else hexs(tx)))
     finally:
+        _pio_close(sm)
         uart.deinit()
         d.write_reg(G["CTRL"], 0)
         bench.release_peers()
@@ -722,8 +727,8 @@ def _s2_spi(res, bench):
                 while sm.rx_fifo():
                     mosi.append(sm.get() & 0xFF)
             ok = mosi == sent and miso == replies
-            res.check("spi.mode%d" % mode, ok, "CPOL=%d CPHA=%d 625 kHz: MOSI %s / MISO %s"
-                      % (cpol, cpha, hexs(mosi), hexs(miso)))
+            res.check("spi.mode%d" % mode, ok, "CPOL=%d CPHA=%d %d Hz: MOSI %s / MISO %s"
+                      % (cpol, cpha, spi_hz(SPI_CLKDIV), hexs(mosi), hexs(miso)))
         finally:
             _pio_close(sm)
             d.write_reg(G["CTRL"], 0)
@@ -852,7 +857,8 @@ def _s2_bridge(res, bench):
         st = bench.poll(lambda: d.dma_status("B")["done"] and d.dma_status("B"), 20000)
         miso = _get_n(bench, 1, len(BRIDGE_MESSAGE))
         res.check("bridge.uart_to_spi", bytes(mosi) == BRIDGE_MESSAGE,
-                  "UART 1 Mb/s -> SM0 -> linked SM1 -> SPI 1.25 MHz: %s" % hexs(mosi))
+                  "UART 1 Mb/s -> SM0 -> linked SM1 -> SPI %d Hz: %s"
+                  % (spi_hz(BRIDGE_SPI_CLKDIV), hexs(mosi)))
         res.check("bridge.spi_miso", miso == replies, "SM1 RX FIFO (target replies): %s"
                   % hexs(miso))
         count = d.dma_status("B")["count"]
@@ -1096,11 +1102,17 @@ def usb_decode(words):
         for i in range(15, -1, -1):
             symbols.append(w >> (2 * i) & 3)
     bits, prev, ones = [], USB_J, 0
-    eop = False
-    for s in symbols:
+    for i, s in enumerate(symbols):
         if s == USB_SE0:
-            eop = True
+            if symbols[i:i + 3] != [USB_SE0, USB_SE0, USB_J]:
+                return {"error": "malformed EOP"}
+            if ones == 6:
+                return {"error": "missing stuffed bit"}
+            if len(bits) % 8:
+                return {"error": "partial byte before EOP"}
             break
+        if s not in (USB_J, USB_K):
+            return {"error": "illegal SE1"}
         b = 1 if s == prev else 0
         prev = s
         if ones == 6:
@@ -1110,11 +1122,11 @@ def usb_decode(words):
             continue
         bits.append(b)
         ones = ones + 1 if b else 0
-    if not eop:
+    else:
         return {"error": "no EOP in %d bit samples" % len(symbols)}
     if bits[:8] != USB_SYNC_BITS:
         return {"error": "bad SYNC %s" % bits[:8]}
-    data = bytes(sum(bits[8 + i + j] << j for j in range(8)) for i in range(0, len(bits) - 15, 8))
+    data = bytes(sum(bits[8 + i + j] << j for j in range(8)) for i in range(0, len(bits) - 8, 8))
     if not data:
         return {"error": "no PID"}
     pid = data[0]
@@ -1122,12 +1134,19 @@ def usb_decode(words):
            "name": USB_PID_NAMES.get(pid, "0x%02X" % pid), "payload": b"", "crc_ok": True}
     if (pid >> 4) ^ (pid & 15) != 15:
         out["error"] = "PID check field"
+    elif pid in (USB_PIDS["ACK"], USB_PIDS["NAK"]):
+        if len(data) != 1:
+            out["error"] = "unexpected handshake data"
     elif pid in (USB_PIDS["DATA0"], USB_PIDS["DATA1"]):
-        if len(data) < 3:
+        if len(data) > 11:
+            out["error"] = "oversized low-speed data packet"
+        elif len(data) < 3:
             out["error"] = "short data packet"
         else:
             out["payload"] = data[1:-2]
             out["crc_ok"] = pcd.usb_crc16(data[1:-2]) == (data[-2] | data[-1] << 8)
+    else:
+        out["error"] = "unexpected reply PID"
     return out
 
 
@@ -1171,24 +1190,27 @@ class UsbHost:
         while _elapsed_us(t0) < timeout_us:
             if rx.rx_fifo():
                 words.append(rx.get())
-                if len(words) > 1 and _has_se0(words[-1]):
+                # An EOP starting in either of the last two slots needs
+                # one more FIFO word to verify both SE0 samples and J.
+                if len(words) > 1 and (_has_se0(words[-1], 2) or
+                                       len(words) > 2 and _has_se0(words[-2])):
                     break
         rx.active(0)
         return usb_decode(words)
 
     def in_(self, address, tries=50):
-        """IN token, retried on NAK; returns the decoded reply (None if no reply)."""
+        """IN token, retried on NAK; returns the decoded reply or an error dict."""
         r = None
         for _ in range(tries):
             r = self.send([usb_token("IN", address)])
-            if r.get("name") != "NAK":
+            if not _usb_ok(r, "NAK"):
                 return r
             _sleep_us(200)
         return r
 
 
-def _has_se0(word):
-    for i in range(16):
+def _has_se0(word, skip_last=0):
+    for i in range(skip_last, 16):
         if not (word >> (2 * i)) & 3:
             return True
     return False
@@ -1236,14 +1258,16 @@ def _s4_usb(res, bench):
         again = host.in_(0)
         res.check("usb.in.data1", _usb_ok(first, "DATA1", USB_DEVICE_DESCRIPTOR[:8]),
                   _usb_desc(first))
-        res.check("usb.lost_ack.replay", _usb_ok(again, "DATA1", USB_DEVICE_DESCRIPTOR[:8]),
-                  "no ACK, IN again -> %s" % _usb_desc(again))
+        if not res.check("usb.lost_ack.replay", _usb_ok(again, "DATA1", USB_DEVICE_DESCRIPTOR[:8]),
+                         "no ACK, IN again -> %s" % _usb_desc(again)):
+            return
         host.send([usb_handshake("ACK")], reply=False)
-        got = bytearray(first["payload"] if first and "error" not in first else b"")
-        pids = [first and first.get("name")]
+        got = bytearray(again["payload"])
+        pids = [again["name"]]
         while len(got) < len(USB_DEVICE_DESCRIPTOR):
             r = host.in_(0)
-            if r is None or "error" in r or not r.get("payload"):
+            expected = "DATA0" if len(pids) % 2 else "DATA1"
+            if not _usb_ok(r, expected, USB_DEVICE_DESCRIPTOR[len(got):len(got) + 8]):
                 break
             got += r["payload"]
             pids.append(r["name"])
@@ -1267,8 +1291,9 @@ def _s4_usb(res, bench):
                   "%s, ring %s" % (_usb_desc(r), setup))
         dev.arm_status_in()
         r = host.in_(0)
-        res.check("usb.set_address.status", _usb_ok(r, "DATA1", b""),
-                  "zero-length " + _usb_desc(r))
+        if not res.check("usb.set_address.status", _usb_ok(r, "DATA1", b""),
+                         "zero-length " + _usb_desc(r)):
+            return
         host.send([usb_handshake("ACK")], reply=False)
         acked = bench.poll(dev.status_acked, 20000)
         if acked:
@@ -1293,7 +1318,8 @@ def _s4_usb(res, bench):
                 dev.arm_in(0, len(USB_DEVICE_DESCRIPTOR))
                 r = host.in_(USB_NEW_ADDRESS)
                 ok = _usb_ok(r, "DATA1", USB_DEVICE_DESCRIPTOR[:8])
-                host.send([usb_handshake("ACK")], reply=False)
+                if ok:
+                    host.send([usb_handshake("ACK")], reply=False)
             dev.abort_in()
             res.check("usb.drift%+d%%" % round(drift * 100), ok,
                       "host TX at %.2f MHz: %s" % (USB_RX_HZ * (1 + drift) / 8e6, _usb_desc(r)))
@@ -1417,6 +1443,92 @@ def eth_decode_la(runs_):
     return None
 
 
+def _nlp_probe(tx):
+    # Copy the actual drive instruction. With TD inverted, SET PINS, 1 drives
+    # low at the release boundary. Then release the pad and park at JMP 3.
+    # A passive falling edge includes the RC decay of the Pico pull-down.
+    i = tx.labels["nlp"]
+    drive, release = tx.words[i:i + 2]
+    if release != 0xE020:  # SET PINDIRS, 0
+        raise ValueError("unexpected link pulse release")
+    # Restart clears OE but preserves the output latch. Restore inverted
+    # idle high with side 0 as we release TD for the real transceiver.
+    return [drive, 0xE001, release | (isa.SIDESET["LOW"] << 11), 0x0003]
+
+
+def _nlp_width(bench, tx, pin):
+    d = bench.drv
+    d.upload(_nlp_probe(tx), bank=0)
+    d.configure(0, 0, 3)
+    d.write_reg(G["OD_MASK"], 1 << (8 + pcd.ETH_TD))
+    sampler = _sm(SM_ETH_RX, _pio_programs()["eth_sampler"], SYS_HZ, in_base=pin)
+    try:
+        sampler.active(1)
+        d.enable(0, restart=True)
+        if not bench.poll(sampler.rx_fifo, 1000):
+            return 0
+        word = sampler.get()
+        # WAIT already saw the first high sample. IN starts on the next tick.
+        ticks = 1
+        while word & 0x80000000:
+            ticks += 1
+            word = (word << 1) & 0xFFFFFFFF
+        return ticks * 1e9 / SYS_HZ
+    finally:
+        d.enable(0, False)
+        _pio_close(sampler)
+
+
+def _nlp_periods(runs_):
+    # RLE durations belong to the preceding level. Measure rising edges
+    # only, so a slow discharge cannot bias the production pulse period.
+    rises = []
+    t = 0
+    for value, dt in runs_:
+        if dt is not None:
+            t += dt
+            if value:
+                rises.append(t)
+    return [b - a for a, b in zip(rises, rises[1:])]
+
+
+def external_arp(bench=None, timeout_us=10_000_000):
+    """Answer one off-board ARP request. Verify the reply at the peer.
+
+    Requires a logic-level Manchester interface with squelched RD. Unlike
+    stage 4, the Pico never drives the data pins. Use an isolated link.
+    """
+    bench = bench or default_bench()
+    bench.release_peers()
+    bench.reset()
+    try:
+        _zero_sram(bench.drv)
+        programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+        trx = pcd.Eth10BaseTTrx(bench.drv, programs, ETH_DUT_MAC, ETH_DUT_IP)
+        trx.start(ethertype=0x0806)
+        bench.log("Listening for ARP who-has 10.0.0.2")
+        start = _now_us()
+        while _elapsed_us(start) < timeout_us:
+            rx = trx.poll_rx()
+            if not rx or not rx[1]:
+                continue
+            frame = rx[0]
+            if crc32(frame[:-4]) != int.from_bytes(frame[-4:], "little"):
+                raise OSError("ARP readback CRC mismatch")
+            reply = pcd.arp_reply(frame[:-4], ETH_DUT_MAC, ETH_DUT_IP)
+            if reply is None:
+                continue
+            trx.send(reply)
+            if not bench.poll(trx.tx_done, 20000):
+                raise OSError("ARP transmit DMA timeout")
+            bench.wait_us(100)  # Let the FIFO and final FCS drain before reset.
+            bench.log("ARP reply staged. Verify 02:00:00:c0:ff:ee at the peer.")
+            return reply
+        raise OSError("no valid ARP request for 10.0.0.2")
+    finally:
+        bench.reset()
+
+
 def _s4_eth(res, bench):
     bench.need_hw()
     d = bench.drv
@@ -1432,91 +1544,24 @@ def _s4_eth(res, bench):
     sms = []
     dma = None
     try:
-        # pull-down release time of TD, measured with a known 100 ns drive pulse
-        meter = _sm(SM_ETH_METER, progs["pulse_meter"], SYS_HZ, in_base=p0, jmp_pin=p0)
-        cal = _sm(SM_ETH_CAL, progs["cal_pulse"], SYS_HZ, set_base=p0)
-        sms += [meter, cal]
-        meter.active(1)
-        cal.active(1)
-        highs = []
-        for _ in range(8):
-            cal.put(0)
-            _sleep_us(200)
-            while meter.rx_fifo():
-                highs.append(meter.get())
-        cal.active(0)
-        meter.active(0)
-        cal_hi = [h for i, h in enumerate(highs) if i % 2 == 0]
-        trx = pcd.Eth10BaseTTrx(d, {"tx": fw.program("eth_10baset_trx", "tx"),
-                                    "rx": fw.program("eth_10baset_trx", "rx")},
-                                ETH_DUT_MAC, ETH_DUT_IP)
-        if cal_hi:
-            cal_ns = sum(cal_hi) * 2e9 / SYS_HZ / len(cal_hi)
-            release_ns = cal_ns - 100.0
-            trx.start()
-            meter.restart()
-            while meter.rx_fifo():
-                meter.get()
-            meter.active(1)
-            vals = []
-            t0 = _now_us()
-            while len(vals) < 9 and _elapsed_us(t0) < 100000:
-                if meter.rx_fifo():
-                    vals.append(meter.get())
-            meter.active(0)
-            his, los = vals[0:-1:2], vals[1:-1:2]
-            width = sum(his) * 2e9 / SYS_HZ / max(1, len(his)) - release_ns
-            period = (sum(his) + sum(los)) * 2e3 / SYS_HZ / max(1, len(los))
-            n_nlp = len(his)
-            nlp_note = "pull-down release %.0f ns removed" % release_ns
-        else:
-            # RP2350-E9 (A2 silicon): internal pull-down cannot discharge Hi-Z while IE=1.
-            # Clear IE on p0 (keeping PDE=1) so the physical wire discharges cleanly, calibrate
-            # release_ns and measure NLP width on uio0 via Bank-1 LA, and cross-check the 16 ms
-            # period against the Pico 2's own clock by toggling IE between rising edges.
-            machine.mem32[pad_p0] &= ~(1 << 6)
-            _sleep_us(50)
-            d.la_arm(presc=0, src_sel=0, trig_mode=0, post=0, cap_mask=1 << pcd.ETH_TD)
-            cal.active(1)
-            for _ in range(8):
-                cal.put(0)
-                _sleep_us(200)
-            cal.active(0)
-            d.la_stop()
-            cal_runs = d.rle_decode(d.la_read())
-            cal_ticks = [dt for k, (v, dt) in enumerate(cal_runs)
-                         if k > 0 and v == 0 and cal_runs[k - 1][0] == 1]
-            release_ns = (sum(cal_ticks) * 1e9 / CHIP_HZ / max(1, len(cal_ticks))) - 100.0
-            trx.start()
-            d.la_arm(presc=0, src_sel=0, trig_mode=0, post=0, cap_mask=1 << pcd.ETH_TD)
-            _sleep_us(75000)
-            d.la_stop()
-            nlp_runs = d.rle_decode(d.la_read())
-            hi_ticks = [dt for k, (v, dt) in enumerate(nlp_runs)
-                        if k > 0 and v == 0 and nlp_runs[k - 1][0] == 1]
-            width = (sum(hi_ticks) * 1e9 / CHIP_HZ / max(1, len(hi_ticks))) - release_ns
-            # Independent Pico-clock period check (toggle IE=0 for 50 us between edges)
-            p_in = Pin(p0, Pin.IN, Pin.PULL_DOWN)
-            edges_us = []
-            for _ in range(4):
-                machine.mem32[pad_p0] &= ~(1 << 6)
-                _sleep_us(50)
-                machine.mem32[pad_p0] |= (1 << 6)
-                t0 = _now_us()
-                while not p_in.value() and _elapsed_us(t0) < 30000:
-                    pass
-                if p_in.value():
-                    edges_us.append(_now_us())
-                _sleep_us(50)
-            machine.mem32[pad_p0] |= (1 << 6)
-            dts = [time.ticks_diff(edges_us[i], edges_us[i - 1]) / 1000.0
-                   for i in range(1, len(edges_us))]
-            period = sum(dts) / len(dts) if dts else 0.0
-            n_nlp = len(hi_ticks)
-            nlp_note = "RP2350-E9 IE=0 LA width + Pico-clock period; release %.0f ns removed" % release_ns
-        res.check("eth.nlp", n_nlp >= 3 and 60 <= width <= 140 and 15.5 <= period <= 16.5,
-                  "%d link pulses: width %.0f ns (100 ns; %s), period %.3f ms (16 ms)"
-                  % (n_nlp, width, nlp_note, period))
+        programs = {k: fw.program("eth_10baset_trx", k) for k in ("tx", "rx")}
+        width = _nlp_width(bench, programs["tx"], p0)
+        res.check("eth.nlp.width", 60 <= width <= 140,
+                  "active-fall diagnostic, Pico PIO %.0f ns (100 ns)" % width)
+        # RP2350-E9 can hold TD high after release. Disable the Pico input
+        # buffer while the FPGA observes normal, unmodified link pulses.
+        machine.mem32[pad_p0] &= ~(1 << 6)
+        trx = pcd.Eth10BaseTTrx(d, programs, ETH_DUT_MAC, ETH_DUT_IP)
+        trx.start()
+        d.la_arm(cap_mask=1 << pcd.ETH_TD)
+        _sleep_us(75000)
+        d.la_stop()
+        machine.mem32[pad_p0] |= 1 << 6
+        periods = _nlp_periods(d.rle_decode(d.la_read()))
+        expected = pcd.eth_nlp_period(*pcd.eth_nlp_counts(pcd.ETH_NLP_CLOCKS))
+        res.check("eth.nlp.period", len(periods) >= 2 and all(p == expected for p in periods),
+                  "bank-1 LA rising intervals %s clocks (want %d, %.6f ms)"
+                  % (periods, expected, expected * 1e3 / CHIP_HZ))
         # ARP request into RD
         request = pcd.arp_request(ETH_HOST_MAC, ETH_HOST_IP, ETH_DUT_IP)
         frame = request + crc32(request).to_bytes(4, "little")
@@ -1531,8 +1576,9 @@ def _s4_eth(res, bench):
         dma = None
         got, crc_ok = rx if rx else (b"", False)
         res.check("eth.rx.arp_request", crc_ok and got == frame,
-                  "64 B Manchester frame -> SM1 DPLL -> DMA-B: %d B, EVT_CRC32_OK=%d"
-                  % (len(got), crc_ok))
+                  "64 B Manchester frame: %d B, valid=%d, %s"
+                  % (len(got), crc_ok, trx.rx_source or "no valid copy"))
+        trx.stop_rx()  # release the shared bank before staging TX
         # ARP reply out of TD: PIO sampler + bank-1 LA (flag 2 = DMA-A start)
         sampler = _sm(SM_ETH_RX, progs["eth_sampler"], ETH_RX_HZ, in_base=p0)
         sms.append(sampler)
@@ -1542,7 +1588,7 @@ def _s4_eth(res, bench):
                  cap_mask=1 << pcd.ETH_TD)
         # Eth10BaseTTrx.reply() split so that the sampler starts right before GO: it
         # triggers on the first rising edge, and a link pulse may come first.
-        reply = pcd.arp_reply(got[:-4], ETH_DUT_MAC, ETH_DUT_IP) if crc_ok else None
+        reply = pcd.arp_reply(got[:-4], ETH_DUT_MAC, ETH_DUT_IP) if crc_ok and got == frame else None
         sent = False
         if reply is not None:
             body = reply + (b"\0" if len(reply) % 2 else b"")
@@ -1572,6 +1618,9 @@ def _s4_eth(res, bench):
         if dma is not None:
             dma.close()
         _pio_close(*sms)
+        # An exception before staging the reply can leave MRX running
+        # independently of CTRL. The register is unused on older images.
+        d.write_reg(G["MRX_CTRL"], 0)
         d.write_reg(G["CTRL"], 0)
         bench.release_peers()
 

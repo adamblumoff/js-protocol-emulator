@@ -6,6 +6,8 @@ MSB first, and allow at least three chip clocks per half SCK period. Select
 the project and start its clock on the demo board before using this driver.
 Copy this file and isa_constants.py together onto the RP2350.
 """
+import struct
+
 try:
     from . import isa_constants as isa
 except ImportError:
@@ -66,7 +68,7 @@ class ProtoCoreDriver:
         """Burst read of `count` words from one register in a single frame. Each
         word's side effect (RX_FIFO pop, SRAM_DATA increment) happens exactly once."""
         rx = self._xfer(bytearray([addr]) + bytearray(2 * count))
-        return [rx[1 + 2 * n] << 8 | rx[2 + 2 * n] for n in range(count)]
+        return list(struct.unpack_from(">%dH" % count, rx, 1)) if count else []
 
     # ------------------------------------------------------------------ global config
     def sys_cfg(self, sram_en=None, pair01=None, pair23=None, imem_bcast=None):
@@ -250,9 +252,9 @@ class ProtoCoreDriver:
     # ------------------------------------------------------------------ CRC-32
     def crc32_config(self, src=0, reflect=True, init_ones=True, xorout_ones=True,
                      append_fcs=False, poly=None, residue=None, init=True):
-        """Attach the CRC-32 unit to DMA 'A'/'B' (src 0 = detached). Defaults are
+        """Attach CRC-32 to DMA A/B or MRX (src 0 = detached). Defaults are
         IEEE 802.3 (reflected 0xEDB88320, residue 0xDEBB20E3)."""
-        src = {0: 0, None: 0, "A": 1, "B": 2}[src]
+        src = {0: 0, None: 0, "A": 1, "B": 2, "MRX": 3}[src]
         g = isa.GLOBAL_REGS
         if poly is not None:
             self.write_reg(g["CRC32_POLY_LO"], poly & 0xFFFF)
@@ -743,15 +745,13 @@ class UsbLsDevice:
 
 
 # ====================================================================== 10BASE-T transceiver
-# Host side of firmware/eth_10baset_trx.pasm (40 MHz chip clock). SM0 transmits on uio0
-# (TD, logic level into a line driver whose enable is the pad's output enable), SM1
-# receives on uio1 (RD, from a squelched line receiver). The engines do everything with
-# a wire-timing requirement: link pulses, preamble/SFD, Manchester coding, DPLL clock
-# recovery, SFD hunt, byte assembly and end of frame. DMA-A streams a frame from bank 0
-# and the CRC-32 unit appends the FCS; DMA-B stores a received frame in bank 0 and the
-# CRC-32 unit checks its residue (EVT_REG.CRC32_OK). The CRC-32 unit serves one channel
-# at a time: arm RX (src B) and TX (src A, append) in turn.
-ETH_TX_SM, ETH_RX_SM = 0, 1
+# Host side of firmware/eth_10baset_trx.pasm at 40 MHz. SM0 drives uio0
+# (TD) into a line driver. The squelched receiver drives uio1 (RD).
+# eth_start_plan uses SM1's DPLL alone. Eth10BaseTTrx probes for the
+# Manchester receive queue, falling back to two samplers on older chips.
+ETH_TX_SM, ETH_RX_SM, ETH_LATE_SM, ETH_GUARD_SM = 0, 1, 2, 3
+ETH_LATE_EOF = 3
+ETH_RX_MASK = (1 << ETH_RX_SM) | (1 << ETH_LATE_SM) | (1 << ETH_GUARD_SM)
 ETH_TD, ETH_RD = 0, 1                  # uio pins
 ETH_FLAG_GO, ETH_FLAG_EOF, ETH_FLAG_TRIG = 0, 1, 2
 ETH_RX_BASE, ETH_RX_MAX = 0, 256       # bank-0 bytes 0..255: received frame (DA .. FCS)
@@ -759,6 +759,16 @@ ETH_TX_BASE = 256                      # bank-0 bytes 256..511: frame to send (D
 ETH_CLOCK_HZ = 40000000
 ETH_NLP_CLOCKS = 16 * ETH_CLOCK_HZ // 1000   # 16 ms link pulse period
 ETH_MIN_FRAME = 60                     # DA .. payload before the FCS (64 bytes with it)
+
+
+def crc32(data, crc=0):
+    """IEEE 802.3 CRC-32 (zlib.crc32), bitwise: MicroPython has no zlib.crc32."""
+    crc ^= 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
 
 
 def eth_nlp_period(z, x, y):
@@ -970,11 +980,103 @@ def icmp_echo_reply(request, my_mac, my_ip):
     return eth_pad(req[6:12] + bytes(my_mac) + b"\x08\x00" + bytes(hdr) + bytes(icmp))
 
 
+# Skip the SPI command byte, reverse each 16-bit word and omit odd padding.
+try:
+    import micropython
+except ImportError:
+    class micropython:
+        # Keep the same receive code runnable in the CPython simulator.
+        @staticmethod
+        def native(fn):
+            return fn
+
+    def _copy_words(src, dst, length):
+        for i in range(length):
+            dst[i] = src[1 + (i ^ 1)]
+else:
+    @micropython.viper
+    def _copy_words(src, dst, length: int):
+        data = ptr8(src)
+        out = ptr8(dst)
+        i = 0
+        while i < length:
+            out[i] = data[1 + (i ^ 1)]
+            i += 1
+
+
+def _check_rx_length(length, buf):
+    if not 1 <= length <= ETH_RX_MAX:
+        raise OSError("invalid MRX descriptor length")
+    if buf is not None and len(buf) < length:
+        raise ValueError("receive buffer too small")
+
+
+class _MRXReader:
+    """Cache pairs of SPI views by word count over two fixed buffers."""
+
+    def __init__(self, drv):
+        g = isa.GLOBAL_REGS
+        self.cs = drv.cs.value
+        self.transfer = drv.spi.write_readinto
+        self.head = bytes([g["MRX_HEAD"], 0, 0])
+        self.pop = bytes([g["MRX_HEAD"] | 128, 0, 1])
+        self.addr = bytearray([g["SRAM_ADDR"] | 128, 0, 0])
+        self.header = bytearray(3)
+        self.request = bytearray(ETH_RX_MAX + 1)
+        self.request[0] = g["SRAM_DATA"]
+        self.payload = bytearray(ETH_RX_MAX + 1)
+        self.views = {}
+
+    @micropython.native
+    def read(self, buf=None):
+        cs, transfer = self.cs, self.transfer
+        header = self.header
+        try:
+            cs(0)
+            transfer(self.head, header)
+            cs(1)
+            if not header[1] & 64:
+                return None
+            length = (header[1] & 1) << 8 | header[2]
+            _check_rx_length(length, buf)
+            valid = bool(header[1] & 32) and length >= ETH_MIN_FRAME + 4
+            size = 1 + length + (length & 1)
+            views = self.views.get(size)
+            if views is None:
+                views = memoryview(self.request)[:size], memoryview(self.payload)[:size]
+                self.views[size] = views
+            self.addr[2] = (header[1] & 14) << 4
+            cs(0)
+            transfer(self.addr, header)
+            cs(1)
+            cs(0)
+            transfer(views[0], views[1])
+            cs(1)
+            # In place, even offsets read two bytes ahead and odd offsets
+            # read themselves. No store clobbers a later source byte.
+            dst = self.payload if buf is None else buf
+            _copy_words(self.payload, dst, length)
+            if buf is None:
+                result = bytes(views[1][:length]), valid
+            else:
+                result = length if valid else -length
+            # Do not release a descriptor on a failed SRAM read.
+            cs(0)
+            transfer(self.pop, header)
+            return result
+        finally:
+            cs(1)
+
+
 class Eth10BaseTTrx:
-    """Synchronous (MicroPython) wrapper running the plans on a ProtoCoreDriver."""
+    """Half duplex. RX owns bank 0 until stop_rx() or send(). On chips
+    with MRX, poll_rx() releases one frame and leaves capture running."""
 
     def __init__(self, drv, programs, mac, ip):
         self.drv = drv
+        self.queued = False
+        self._receiving = False
+        self.rx_source = None
         self.programs = programs
         self.mac, self.ip = bytes(mac), bytes(ip)
 
@@ -985,36 +1087,228 @@ class Eth10BaseTTrx:
             else:
                 self.drv.write_burst(step[1], step[2])
 
-    def start(self, nlp_clocks=ETH_NLP_CLOCKS):
+    def start(self, nlp_clocks=ETH_NLP_CLOCKS, use_queue=True, ethertype=None, prefer_early=False):
+        """Optionally match the outer EtherType or favor early phase excursions."""
+        if ethertype is not None and not (isinstance(ethertype, int) and 0 <= ethertype <= 65535):
+            raise ValueError("invalid EtherType")
+        self.ethertype = ethertype
+        self._options = (2 if ethertype is not None else 0) | (4 if prefer_early else 0)
+        g = isa.GLOBAL_REGS
+        self.stop_rx()
         self.run(eth_start_plan(self.programs, nlp_clocks))
+        self.drv.write_reg(g["CTRL"], 1 << ETH_TX_SM)
+        self.queued = bool(use_queue and self.drv.read_reg(g["MRX_HEAD"]) & 0x8000)
+        if self._options and not self.queued:
+            raise RuntimeError("requested MRX options require the hardware queue")
+        if self.queued:
+            self._reader = _MRXReader(self.drv) if hasattr(self.drv, "spi") else None
+            self.arm_rx()
+            return
+        # Older images need two fixed phases and an independent idle detector.
+        rx = self.programs["rx"]
+        for sm, entry in ((ETH_RX_SM, "early"), (ETH_LATE_SM, "late"), (ETH_GUARD_SM, "guard")):
+            if sm != ETH_RX_SM:
+                self.drv.upload(rx.words, bank=sm)
+            guard = sm == ETH_GUARD_SM
+            self.drv.configure(sm, rx.labels[entry], rx.labels["park" if guard else "again"],
+                               in_base=ETH_RD, jmp_pin=ETH_RD, in_right=True,
+                               btu_cfg2=0, clkfrac=0, shiftctrl=0 if guard else 1)
         self.arm_rx()
 
     def arm_rx(self):
+        """Start RX. Repeated arms preserve unread frames on queue-capable chips."""
+        g = isa.GLOBAL_REGS
+        if self.queued:
+            if not self._receiving:
+                self.drv.dma_abort("A")
+                self.drv.dma_abort("B")
+                self.drv.crc32_config("MRX", poly=0xEDB88320, residue=0xDEBB20E3)
+                if self.ethertype is not None:
+                    self.drv.write_reg(g["MRX_CTRL"], 0)
+                    self.drv.write_reg(g["MRX_TYPE"], self.ethertype)
+                config = 0xD501 | ETH_RD << 4 | self._options
+                self.drv.write_reg(g["MRX_CTRL"], config)
+                if self._options and self.drv.read_reg(g["MRX_CTRL"]) != config:
+                    self.drv.write_reg(g["MRX_CTRL"], 0)
+                    raise RuntimeError("requested MRX options unavailable on this image")
+                self._receiving = True
+                self.rx_source = None
+            return
+        running = self._stop_rx()
+        # Both samplers continue into idle after the guard commits. Flush
+        # their partial bytes and FIFOs before either DMA can see them.
+        self.drv.write_reg(g["CTRL"], running | ETH_RX_MASK << 4)
+        self.drv.write_reg(g["IRQ_REG"], 1 << ETH_LATE_EOF)
+        self.drv.dma_setup("A", ETH_LATE_SM, False, ETH_TX_BASE, ETH_RX_MAX,
+                           commit_flag=ETH_LATE_EOF)
         self.run(eth_rx_plan())
+        self.drv.write_reg(g["CTRL"], running | ETH_RX_MASK)
+        self._receiving = True
+        self.rx_source = None
+
+    def stop_rx(self):
+        """Release bank 0 and discard any queued frames and statistics."""
+        if not self._receiving:
+            return
+        if self.queued:
+            self.drv.write_reg(isa.GLOBAL_REGS["MRX_CTRL"], 0)
+            self._receiving = False
+        else:
+            self._stop_rx()
+
+    def rx_stats(self):
+        """Read wrapping 16-bit counters. Good and bad include queue drops."""
+        if not self.queued:
+            raise RuntimeError("no hardware receive queue")
+        g = isa.GLOBAL_REGS
+        return tuple(self.drv.read_reg(g[key]) for key in ("MRX_GOOD", "MRX_BAD", "MRX_DROPS"))
+
+    def rx_filtered(self):
+        """Frames intentionally excluded from the queue, modulo 65536."""
+        if not self.queued or self.ethertype is None:
+            return 0
+        return self.drv.read_reg(isa.GLOBAL_REGS["MRX_FILTERED"])
+
+    def rx_failure(self):
+        """First invalid frame since arming the dual-edge FPGA, or None.
+
+        Read before stopping RX. Samples are chronological, LSB first,
+        alternating rising and falling edges at 12.5 ns intervals.
+        """
+        read = self.drv.read_reg
+        if read(0x77) != 0xDD01:
+            raise RuntimeError("FPGA receive recorder unavailable")
+        status = read(0x70)
+        if status == 0xD000:
+            return None
+        if status & 0xF800 != 0xD800:
+            raise OSError("invalid receive recorder status")
+        cursor = read(0x75)
+        if cursor >= 2048:
+            raise OSError("invalid receive recorder cursor")
+        wrapped = status & 0x400
+        count = 2048 if wrapped else cursor
+        self.drv.write_reg(0x75, cursor if wrapped else 0)
+        samples = bytearray(count * 2)
+        for start in range(0, count, 64):
+            words = self.drv.read_burst(0x76, min(64, count - start))
+            for i, word in enumerate(words):
+                struct.pack_into("<H", samples, 2 * (start + i), word)
+        reasons = ("short", "overflow", "end", "crc")
+        result = {
+            "length": read(0x71), "crc": read(0x72) | read(0x73) << 16,
+            "good_before": read(0x74), "filtered": bool(status & 32),
+            "missed": bool(status & 16), "end_level": (status >> 9) & 1,
+            "trailing_bits": (status >> 6) & 7,
+            "errors": [name for bit, name in enumerate(reasons) if status & (1 << bit)],
+            "samples": samples,
+        }
+        if read(0x70) != status:
+            raise OSError("receive recorder reset during read")
+        return result
+
+    def _stop_rx(self):
+        g = isa.GLOBAL_REGS
+        running = self.drv.read_reg(g["CTRL"]) & 15 & ~ETH_RX_MASK
+        self.drv.write_reg(g["CTRL"], running)
+        self.drv.dma_abort("A")
+        self.drv.dma_abort("B")
+        # ABORT leaves DONE latched. Do not report a receive as TX completion.
+        self.drv.write_reg(g["DMA_A_CUR"], 1 << 13)
+        self.drv.write_reg(g["EVT_REG"], 1 << isa.EVENTS["DMA_A_DONE"])
+        self._receiving = False
+        return running
+
+    def _read_frame(self, base, status):
+        count = status["count"]
+        if not 0 < count <= ETH_RX_MAX or status["ovf"] or status["conflict"]:
+            return b""
+        words = self.drv.sram_read(0, base >> 1, (count + 1) >> 1)
+        return bytes(b for w in words for b in (w & 255, w >> 8))[:count]
+
+    @micropython.native
+    def poll_rx_into(self, buf):
+        """Fill a bytearray with one queued frame including FCS.
+
+        Return None if idle, positive length if valid, negative length if
+        invalid. A short buffer leaves the frame queued for retry. Reuse
+        ETH_RX_MAX bytes for all supported lengths. Requires MRX.
+        """
+        if not isinstance(buf, bytearray):
+            raise TypeError("receive buffer must be a bytearray")
+        if not self._receiving:
+            return None
+        if not self.queued:
+            raise RuntimeError("no hardware receive queue")
+        return self._poll_queue(buf)
+
+    @micropython.native
+    def _poll_queue(self, buf):
+        if self._reader:
+            result = self._reader.read(buf)
+            if result is None:
+                return None
+            valid = result[1] if buf is None else result > 0
+        else:
+            reg = isa.GLOBAL_REGS["MRX_HEAD"]
+            head = self.drv.read_reg(reg)
+            if not head & 0x4000:
+                return None
+            length = head & 511
+            _check_rx_length(length, buf)
+            words = self.drv.sram_read(0, (head >> 9 & 7) * 32, (length + 1) // 2)
+            frame = struct.pack("<%dH" % len(words), *words)[:length]
+            valid = bool(head & 0x2000) and length >= ETH_MIN_FRAME + 4
+            if buf is None:
+                result = frame, valid
+            else:
+                buf[:length] = frame
+                result = length if valid else -length
+            self.drv.write_reg(reg, 1)
+        self.rx_source = "MRX hardware CRC" if valid else None
+        return result
 
     def poll_rx(self):
-        """None while no frame has ended; else (frame bytes DA .. FCS, crc_ok)."""
-        st = self.drv.dma_status("B")
-        if not st["done"]:
+        """Return (frame including FCS, valid) or None while reception is pending."""
+        if not self._receiving:
             return None
-        evt = self.drv.read_reg(isa.GLOBAL_REGS["EVT_REG"])
-        n = min(st["count"], ETH_RX_MAX)
-        words = self.drv.sram_read(0, ETH_RX_BASE >> 1, (n + 1) >> 1)
-        frame = bytes(b for w in words for b in (w & 255, w >> 8))[:n]
-        return frame, bool(evt >> isa.EVENTS["CRC32_OK"] & 1)
+        if self.queued:
+            return self._poll_queue(None)
+        primary = self.drv.dma_status("B")
+        frame = b""
+        if primary["done"]:
+            frame = self._read_frame(ETH_RX_BASE, primary)
+            evt = self.drv.read_reg(isa.GLOBAL_REGS["EVT_REG"])
+            if len(frame) >= ETH_MIN_FRAME + 4 and evt & (1 << isa.EVENTS["CRC32_OK"]):
+                self.rx_source = "SM1 hardware CRC"
+                self._stop_rx()
+                return frame, True
+        late = self.drv.dma_status("A")
+        if late["done"]:
+            alt = self._read_frame(ETH_TX_BASE, late)
+            if (len(alt) >= ETH_MIN_FRAME + 4 and
+                    crc32(alt[:-4]).to_bytes(4, "little") == alt[-4:]):
+                self.rx_source = "SM2 software CRC"
+                self._stop_rx()
+                return alt, True
+            if primary["done"]:
+                self._stop_rx()
+                return frame, False
+        return None
 
     def send(self, frame):
         """Queue DA .. payload (padded to 60 bytes); the hardware appends the FCS."""
         frame = eth_pad(frame)
         if len(frame) > 512 - ETH_TX_BASE:
             raise ValueError("frame too long for the TX buffer")
+        self.stop_rx()
         data = frame + (b"\0" if len(frame) % 2 else b"")
         self.drv.sram_write(0, ETH_TX_BASE >> 1,
                             [data[i] | data[i + 1] << 8 for i in range(0, len(data), 2)])
         self.run(eth_tx_plan(len(frame)))
 
     def tx_done(self):
-        return bool(self.drv.dma_status("A")["done"])
+        return not self._receiving and bool(self.drv.dma_status("A")["done"])
 
     def reply(self, frame, crc_ok):
         """Answer an ARP who-has or ICMP echo for our address. Frames with a bad FCS

@@ -18,7 +18,7 @@ cover: timeout 60
 smtbmc yices
 
 [script]
-read_verilog -formal -I. host_spi.v bitstream_unit.v proto_engine.v sram_port.v crc32_unit.v dma_engine.v logic_analyzer.v mem_subsys.v protocore_top.v
+read_verilog -formal -I. host_spi.v bitstream_unit.v proto_engine.v sram_port.v crc32_unit.v dma_engine.v logic_analyzer.v manchester_rx.v mem_subsys.v protocore_top.v
 hierarchy -top protocore_top
 proc
 # The SPI frame is slower than these tasks. Quantify its decoded host bus.
@@ -43,6 +43,7 @@ check -assert
 ../src/crc32_unit.v
 ../src/dma_engine.v
 ../src/logic_analyzer.v
+../src/manchester_rx.v
 ../src/mem_subsys.v
 ../src/protocore_top.v
 protocore_safety_formal.sv

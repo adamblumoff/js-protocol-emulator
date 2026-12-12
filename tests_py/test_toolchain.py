@@ -601,7 +601,7 @@ def test_timestamp_wrap_high_byte_and_irq_masks():
 def rtl_sources():
     src = ROOT / "src"
     names = ("project", "host_spi", "bitstream_unit", "proto_engine", "sram_port", "crc32_unit",
-             "dma_engine", "logic_analyzer", "mem_subsys", "protocore_top")
+             "dma_engine", "logic_analyzer", "manchester_rx", "mem_subsys", "protocore_top")
     model = ROOT / "test" / "sram_model"
     return [str(src / (n + ".v")) for n in names] + [
         str(model / "RM_IHPSG13_1P_256x16_c2_bm_bist.v"),

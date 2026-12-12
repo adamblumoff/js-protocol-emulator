@@ -217,18 +217,25 @@ registers:
     DMA_B_BASE:    0x59
     DMA_B_LEN:     0x5A
     DMA_B_CUR:     0x5B
-    CRC32_CTRL:    0x5C  # [1:0] src (0 off, 1 DMA-A, 2 DMA-B), [2] reflect, [3] init_ones, [4] xorout_ones, [5] append_fcs; W [6] init
+    CRC32_CTRL:    0x5C  # [1:0] src (0 off, 1 DMA-A, 2 DMA-B, 3 Manchester RX), [2] reflect, [3] init_ones, [4] xorout_ones, [5] append_fcs; W [6] init
     CRC32_POLY_LO: 0x5D
     CRC32_POLY_HI: 0x5E
     CRC32_RES_LO:  0x5F
     CRC32_RES_HI:  0x60
     CRC32_VAL_LO:  0x61  # RO live CRC register [15:0]
     CRC32_VAL_HI:  0x62  # RO live CRC register [31:16]
+    MRX_CTRL:      0x63  # [15:8] sync byte, [6:4] input pin, [2] prefer early transient, [1] EtherType filter, [0] enable. Any write flushes the queue and counters.
+    MRX_HEAD:      0x64  # [15] present, [14] ready, [13] valid, [11:9] start block, [8:0] length. Write 1 to release.
+    MRX_GOOD:      0x65  # valid frames including queue drops, modulo 65536
+    MRX_BAD:       0x66  # invalid frames after sync, modulo 65536
+    MRX_DROPS:     0x67  # frames lost to buffer or write-slot exhaustion, modulo 65536
     LA_CTRL:       0x68  # see bitfields.LA_CTRL
     LA_PRESC:      0x69  # 16-bit prescaler: one sample every PRESC + 1 clocks
     LA_TRIG:       0x6A  # {mask[7:0], value[7:0]} pattern trigger
     LA_POST:       0x6B  # [7:0] post-trigger words (0 = 256), [15:8] capture mask (reset 0xFF)
     LA_STATUS:     0x6C  # RO [15] armed, [14] triggered, [13] done, [12] wrapped, [11] overflow, [7:0] wptr
+    MRX_TYPE:      0x6D  # EtherType (bytes 12 and 13 in network order), writable with MRX stopped
+    MRX_FILTERED:  0x6E  # frames suppressed by the filter, modulo 65536 (excluded from DROPS)
 
   per_engine_base: 0x10
   per_engine_stride: 0x10

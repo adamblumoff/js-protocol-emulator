@@ -1,0 +1,36 @@
+$date
+  2026-12-10
+$end
+$version
+  ALIENTEK DL16 headless capture
+$end
+$timescale 1ps $end
+$scope module dl16 $end
+$var wire 1 ! ETH_RD_uio1 $end
+$var wire 1 " ETH_TD_uio0 $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0"
+#3000000000
+1"
+#3001292000
+0"
+#3001304000
+1"
+#3001308000
+0"
+#19000204000
+1"
+#19001508000
+0"
+#35000412000
+1"
+#35001700000
+0"
+#51000620000
+1"
+#51001908000
+0"
+#60000000000

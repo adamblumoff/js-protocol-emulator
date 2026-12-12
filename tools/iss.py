@@ -1119,6 +1119,132 @@ class Crc32:
             self.crc = _step8(self.crc, in_q, old_poly, old_ctrl & 4)
 
 
+class ManchesterRx:
+    """Four-clock Manchester recovery and the circular bank-0 receive queue."""
+
+    def __init__(self):
+        self.ctrl = self.ethertype = 0
+        self.flush()
+
+    def flush(self):
+        self.head = self.tail = self.good = self.bad = self.drops = 0
+        self.desc = [0] * 8
+        self.filtered = self.finish = 0
+        self.residue_ok = self.end_ok = self.mismatch = False
+        self.pending = None
+        self.count = self.hist = self.quiet = self.look = 0
+        self.overflow = self.missed = False
+        self.acquire(False)
+
+    def acquire(self, rising):
+        self.stable_bits = 0
+        self.locked = rising
+        self.first = True
+        self.timer = 1
+        self.data = False
+        self.bit_no = self.shift = 0
+
+    def regs(self):
+        front = 0x8000 | (self.head & 7) << 9
+        if self.head != self.tail:
+            front |= 0x4000 | self.desc[self.head & 7]
+        return self.ctrl, front, self.good, self.bad, self.drops
+
+    def step(self, enabled, pins, ctrl, pop, match, slot):
+        """Return a bank write, CRC init and optional byte for the CRC pipeline."""
+        if not enabled and not self.ctrl:
+            return None, False, None
+        if not enabled or ctrl is not None:
+            self.ctrl = (ctrl & 0xFF77) if enabled else 0
+            self.flush()
+            return None, False, None
+        if not self.ctrl & 1:
+            return None, False, None
+
+        full = (self.tail + self.count // 64) % 16 == (self.head ^ 8)
+        if pop and self.head != self.tail:
+            length = self.desc[self.head & 7] & 511
+            self.head = (self.head + (length + 63) // 64) % 16
+        store = None
+        if slot:
+            store, self.pending = self.pending, None
+
+        if self.finish:
+            if self.finish == 6:
+                self.residue_ok = match
+            self.finish -= 1
+            if not self.finish:
+                valid = bool(self.residue_ok and self.end_ok and not self.overflow and self.count >= 64)
+                self.good = (self.good + valid) & 65535
+                self.bad = (self.bad + (not valid)) & 65535
+                if self.ctrl & 2 and (self.mismatch or self.count < 14):
+                    self.filtered = (self.filtered + 1) & 65535
+                elif self.missed or self.pending is not None:
+                    self.drops = (self.drops + 1) & 65535
+                elif self.count:
+                    self.desc[self.tail & 7] = self.count | valid << 13
+                    self.tail = (self.tail + (self.count + 63) // 64) % 16
+                self.count = 0
+                self.overflow = self.missed = self.mismatch = False
+                self.pending = None
+
+        rd = self.look >> 17
+        ahead = self.look ^ (self.look >> 1)
+        self.look = (self.look << 1 | (pins >> (self.ctrl >> 4 & 7) & 1)) & 0x3FFFF
+        h = self.hist
+        changed = rd != (h & 1)
+        self.hist = (h << 1 | rd) & 127
+        self.quiet = 0 if changed else min(7, self.quiet + 1)
+        init, feed = False, None
+        if not self.locked or self.quiet == 7:
+            if self.data:
+                self.finish = 8
+                self.end_ok = bool(rd and self.bit_no <= 2)
+            self.acquire(changed and rd)
+        elif self.timer:
+            self.timer -= 1
+        else:
+            edges = h ^ (h >> 1)
+            ambiguous = not (h ^ (h >> 2)) & 1
+            advance = False
+            if (edges & 0x25) == 0x25:
+                for k in range(16, -1, -2):
+                    if not ahead & (1 << k):
+                        advance = k % 4 == 2 and not ahead & (2 << k) and ahead & (1 << (k - 2))
+                        if self.ctrl & 4 and self.stable_bits == 63 and k in (16, 14):
+                            previous = changed if k == 16 else ahead & (2 << k)
+                            advance |= not previous and bool(ahead & (1 << (k - 1)))
+                        break
+            self.stable_bits = 0 if edges & 5 else min(63, self.stable_bits + 1)
+            if not self.first and ((edges & 12) == 12 or advance or (ambiguous and edges & 32)):
+                sample, self.timer = h >> 1 & 1, 2
+            elif not self.first and ambiguous:
+                sample, self.timer = rd, 4
+            else:
+                sample, self.timer = h & 1, 3
+            self.first = False
+            self.shift = self.shift >> 1 | sample << 7
+            if not self.data:
+                self.data = init = self.shift == self.ctrl >> 8
+            else:
+                self.bit_no = (self.bit_no + 1) % 8
+                if not self.bit_no:
+                    feed = self.shift
+                    mismatch = self.mismatch
+                    if self.ctrl & 2 and self.count in (12, 13):
+                        expected = self.ethertype >> 8 if self.count == 12 else self.ethertype & 255
+                        self.mismatch |= feed != expected
+                    if self.count == 256:
+                        self.overflow = True
+                    else:
+                        if full or self.pending is not None:
+                            self.missed = True
+                        elif not self.missed and not mismatch:
+                            self.pending = ((self.tail * 64 + self.count) % 512, feed)
+                        self.count += 1
+        return store, init, feed
+
+
 class LogicAnalyzer:
     """logic_analyzer."""
 
@@ -1269,6 +1395,7 @@ class ProtoCoreISS:
         for d in self.dma:
             d.reset()
         self.crc32.reset()
+        self.mrx = ManchesterRx()
         self.la.reset()
         # top
         self.uio_s1 = self.uio_sync = self.gp_s1 = self.gp_sync = 0
@@ -1337,8 +1464,14 @@ class ProtoCoreISS:
         if 0x5C <= a <= 0x62:
             return (c.ctrl, c.poly & 0xFFFF, c.poly >> 16, c.res & 0xFFFF, c.res >> 16,
                     c.crc & 0xFFFF, c.crc >> 16)[a - 0x5C]
+        if 0x63 <= a <= 0x67:
+            return self.mrx.regs()[a - 0x63]
         if 0x68 <= a <= 0x6C:
             return self.la.regs()[a - 0x68]
+        if a == 0x6D:
+            return self.mrx.ethertype
+        if a == 0x6E:
+            return self.mrx.filtered
         return 0
 
     def _rdata(self, a):
@@ -1511,9 +1644,18 @@ class ProtoCoreISS:
         h_ret = self.h_rinfl and (s1.rd_valid if self.h_rbank else
                                   (s0.rd_valid and s0.rd_tag in (0, 3)))
 
+        if wr_at(0x6D) and not self.mrx.ctrl & 1:
+            self.mrx.ethertype = wdata
+        store, rx_init, rx_byte = self.mrx.step(
+            sram_en and crc_src == 3, uio_eff, wdata if wr_at(0x63) else None,
+            wr_at(0x64) and wdata & 1, crc_match, cyc == 2 and not ob["sreq"])
+
         # bank 0 arbiter
         if cyc == 1:
             b0 = (oa["sreq"], oa["swe"], oa["saddr"], oa["swdata"], oa["sbm"])
+        elif store is not None:
+            byte_addr, payload = store
+            b0 = (1, 1, byte_addr >> 1, payload * 257, 0xFF00 if byte_addr & 1 else 0xFF)
         elif cyc == 2:
             b0 = (ob["sreq"], ob["swe"], ob["saddr"], ob["swdata"], ob["sbm"])
         else:
@@ -1596,9 +1738,9 @@ class ProtoCoreISS:
 
         # memory subsystem
         crc.commit((wr_at(0x5C), wr_at(0x5D), wr_at(0x5E), wr_at(0x5F), wr_at(0x60)), wdata,
-                   (crc_a and oa["crc_init"]) or (crc_b and ob["crc_init"]),
-                   (crc_a and oa["crc_feed"]) or (crc_b and ob["crc_feed"]),
-                   ob["crc_byte"] if crc_b else oa["crc_byte"])
+                   rx_init or (crc_a and oa["crc_init"]) or (crc_b and ob["crc_init"]),
+                   rx_byte is not None or (crc_a and oa["crc_feed"]) or (crc_b and ob["crc_feed"]),
+                   rx_byte if rx_byte is not None else ob["crc_byte"] if crc_b else oa["crc_byte"])
         b0_valid, b0_tag, b0_data = s0.rd_valid, s0.rd_tag, s0.rd_data
         da.commit(host_tx_wr, b0_valid and b0_tag == 1, b0_data)
         db.commit(host_tx_wr, b0_valid and b0_tag == 2, b0_data)

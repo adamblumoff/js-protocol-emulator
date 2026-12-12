@@ -396,18 +396,48 @@ Sub-op from `count`: `2` = `STUFF_FLUSH`, `3` = `CRC_BIT`, `4` = `CRC_ALL`, anyt
   waits (inhibited) until A finishes.
 
 ### 9.3 CRC-32 Stream Unit (`0x5C..0x62`)
-- `CTRL`: `[1:0] src` (0 off, 1 DMA-A, 2 DMA-B), `[2] reflect`, `[3] init_ones`, `[4] xorout_ones`,
+- `CTRL`: `[1:0] src` (0 off, 1 DMA-A, 2 DMA-B, 3 MRX), `[2] reflect`, `[3] init_ones`, `[4] xorout_ones`,
   `[5] append_fcs`, `[6]` W1 init pulse. Reset `0x1C` (IEEE 802.3 settings, detached).
   `POLY` resets to `0xEDB88320`, `RES` to `0xDEBB20E3`. `VAL` = live CRC register.
 - Byte-parallel: a fed byte is registered (`in_q`, `busy = 1` during the next clock), then 8
   unrolled stages update the CRC: reflected `fb = c[0] ^ d[i]` for `i = 0..7`,
   `c = (c >> 1) ^ (fb ? POLY : 0)`; MSB-first `fb = c[31] ^ d[7-i]`, `c = (c << 1) ^ (fb ? POLY : 0)`.
   A byte fed in clock `t` is reflected in `VAL` at `t+2`.
-- Init (attached DMA start or `CTRL[6]`): `crc <= init_ones ? 0xFFFFFFFF : 0`.
+- Init (attached DMA start, MRX sync or `CTRL[6]`): `crc <= init_ones ? 0xFFFFFFFF : 0`.
 - FCS bytes for TX append: `x = crc ^ (xorout_ones ? ~0 : 0)`, sent LSB byte first when
   `reflect = 1` (Ethernet) and MSB byte first otherwise.
 - RX check: `crc == RES` at DMA completion (for IEEE 802.3 the residue over data + FCS is
   `0xDEBB20E3`).
+
+### 9.3.1 Queued Manchester receive (`0x63..0x67`, `0x6D..0x6E`)
+
+- Enable SRAM and select CRC source 3 before writing `MRX_CTRL`: [15:8] sync byte
+  (Ethernet 0xD5), [6:4] input in `uio_eff`, [2] prefer early transitions, [1] filter
+  by EtherType, [0] enable. A write flushes the queue,
+  decoder and counters. Disabling SRAM or changing CRC source also clears the configuration.
+- Sample at four clocks per bit, acquire on a rising edge, and shift LSB first.
+  Sync initializes CRC-32. Feed every complete byte after sync, including the FCS.
+  Seven unchanged clocks end reception. A valid frame has 64–256 bytes, the configured
+  residue, a high end pulse and at most two trailing decoded bits. Oversize frames
+  report at most 256 bytes and are invalid. No descriptor is issued for zero bytes.
+- With bit 2 set, after at least 63 stable bit cells a pair of transitions one tick
+  ahead of the expected phase can select the earlier sample if the edges realign
+  within two bits. The default leaves this ambiguous case on the original phase.
+- Program `MRX_TYPE` while disabled. Writes while enabled are ignored. With bit 1
+  set, compare bytes 12 and 13 to the high and low bytes of `MRX_TYPE` respectively.
+  Missing or mismatched fields suppress publication, even if the queue is full.
+  Matching frames still require a validity check. VLAN tags are not parsed.
+- Reserve bank 0 for receive. The receiver uses idle DMA-B slots and allocates consecutive
+  64-byte blocks, wrapping at 512 bytes. When storage runs out or a pending byte cannot
+  be written in time, discard the frame and keep all unread descriptors. Publication
+  occurs eight clocks after end detection so the last byte has two extra DMA-B slots.
+- `MRX_HEAD` reads [15] present, [14] ready, [13] valid, [11:9] first block, [8:0] byte count.
+  With ready set, read from word `block * 32` through the SRAM mailbox, then write 1
+  to `MRX_HEAD` to free that frame. Popping an empty queue has no effect.
+- `MRX_GOOD` and `MRX_BAD` count frames after sync, including dropped frames.
+  `MRX_FILTERED` counts deliberate exclusions. `MRX_DROPS` counts storage losses
+  among selected frames. Each counter wraps modulo 65536. These registers
+  are read individually. MRX uses the descriptor validity bit instead of `CRC32_OK`.
 
 ### 9.4 RLE Logic Analyzer (`0x68..0x6C`, bank 1)
 - `CTRL`: `[0]` ARM (W1; reads `armed`), `[1] src_sel`, `[2] tick_src`, `[4:3] tick_sm`,

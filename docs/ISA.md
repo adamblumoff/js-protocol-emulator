@@ -107,11 +107,18 @@ Engines address `flags[7:0] = {evt_flags[3:0], irq_flags[3:0]}` with `index[2:0]
 | `0x60` | `CRC32_RES_HI` |
 | `0x61` | `CRC32_VAL_LO` |
 | `0x62` | `CRC32_VAL_HI` |
+| `0x63` | `MRX_CTRL` |
+| `0x64` | `MRX_HEAD` |
+| `0x65` | `MRX_GOOD` |
+| `0x66` | `MRX_BAD` |
+| `0x67` | `MRX_DROPS` |
 | `0x68` | `LA_CTRL` |
 | `0x69` | `LA_PRESC` |
 | `0x6A` | `LA_TRIG` |
 | `0x6B` | `LA_POST` |
 | `0x6C` | `LA_STATUS` |
+| `0x6D` | `MRX_TYPE` |
+| `0x6E` | `MRX_FILTERED` |
 
 Per-engine registers live at `0x10 + sm * 0x10 + offset`:
 

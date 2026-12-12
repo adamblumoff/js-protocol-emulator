@@ -147,11 +147,18 @@
 `define REG_CRC32_RES_HI   7'h60
 `define REG_CRC32_VAL_LO   7'h61
 `define REG_CRC32_VAL_HI   7'h62
+`define REG_MRX_CTRL       7'h63
+`define REG_MRX_HEAD       7'h64
+`define REG_MRX_GOOD       7'h65
+`define REG_MRX_BAD        7'h66
+`define REG_MRX_DROPS      7'h67
 `define REG_LA_CTRL        7'h68
 `define REG_LA_PRESC       7'h69
 `define REG_LA_TRIG        7'h6A
 `define REG_LA_POST        7'h6B
 `define REG_LA_STATUS      7'h6C
+`define REG_MRX_TYPE       7'h6D
+`define REG_MRX_FILTERED   7'h6E
 
 `define REG_SM_BASE     7'h10
 `define REG_SM_STRIDE   7'h10

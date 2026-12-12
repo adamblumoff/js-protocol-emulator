@@ -57,7 +57,7 @@ module mem_subsys_formal(input wire clk);
   wire [15:0] s0_din, s0_bm, s1_din, s1_bm;
   wire [1:0] cyc;
   wire h_busy, h_ret, h_b0, h_b1, h_do_w, b0_req;
-  wire a_sreq, a_swe, b_sreq, b_swe, a_tx_push, b_tx_push;
+  wire rx_store, a_sreq, a_swe, b_sreq, b_swe, a_tx_push, b_tx_push;
   wire [3:0] a_tx_own, b_tx_own, a_rx_pop, b_rx_pop;
   wire [8:0] a_byte_addr, b_byte_addr;
   wire [15:0] a_cur_rd, b_cur_rd;
@@ -128,11 +128,11 @@ module mem_subsys_formal(input wire clk);
 
     if (past_valid) begin
       bank0_slot_rotation: assert (cyc == ($past(rst_n) ? $past(cyc) + 2'd1 : 2'd0));
-      bank0_requests_exclusive: assert ($onehot0({h_b0, a_sreq, b_sreq}));
+      bank0_requests_exclusive: assert ($onehot0({h_b0, a_sreq, b_sreq, rx_store}));
       bank0_host_slots: assert (!h_b0 || cyc == 0 || cyc == 3);
       bank0_dma_a_slot: assert (!a_sreq || cyc == 1);
       bank0_dma_b_slot: assert (!b_sreq || cyc == 2);
-      bank0_grants_issued: assert (b0_req == (h_b0 || a_sreq || b_sreq));
+      bank0_grants_issued: assert (b0_req == (h_b0 || a_sreq || b_sreq || rx_store));
       dma_never_pushes_full: assert (((dma_tx_push | a_push | b_push) & tx_full) == 0);
       dma_owns_fifo_on_push: assert ((dma_tx_push & ~dma_tx_own) == 0);
       dma_channels_never_double_push: assert ((a_push & b_push) == 0);

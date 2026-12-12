@@ -1,6 +1,7 @@
 .DS_Store
 .idea
 *.vcd
+!docs/captures/*.vcd
 *.fst
 *.fst.hier
 runs

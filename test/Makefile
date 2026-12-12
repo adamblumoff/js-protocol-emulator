@@ -7,7 +7,7 @@ FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = project.v sram_bb.v host_spi.v bitstream_unit.v proto_engine.v sram_port.v \
-                  crc32_unit.v dma_engine.v logic_analyzer.v mem_subsys.v protocore_top.v
+                  crc32_unit.v dma_engine.v logic_analyzer.v manchester_rx.v mem_subsys.v protocore_top.v
 
 # Behavioural model of the IHP SRAM macro (RTL and gate level simulation).
 # SIM also skips the macro's blackbox declaration in src/sram_bb.v; FUNCTIONAL

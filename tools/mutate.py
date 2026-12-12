@@ -20,7 +20,7 @@ CAD_BIN = Path.home() / ".local/opt/oss-cad-suite/bin"
 RTL = (
     "project.v", "host_spi.v", "bitstream_unit.v", "proto_engine.v",
     "protocore_top.v", "sram_port.v", "mem_subsys.v", "dma_engine.v",
-    "crc32_unit.v", "logic_analyzer.v",
+    "crc32_unit.v", "logic_analyzer.v", "manchester_rx.v",
 )
 SRAM_MODELS = Path("test/sram_model")
 

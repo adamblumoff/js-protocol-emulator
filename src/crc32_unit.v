@@ -1,14 +1,14 @@
 /*
  * ProtoCore CRC-32 stream unit (registers 0x5C..0x62).
  *
- * Byte-parallel programmable 32-bit CRC: the attached DMA channel's byte
+ * Byte-parallel programmable 32-bit CRC: the selected stream's byte
  * strobe is registered (in_q / in_v), then 8 unrolled shift/XOR stages update
  * the registered CRC. A byte fed in cycle t is reflected in crc at t+2, and
  * `busy` is high during t+1.
  *
  *  - reflect = 1: LSB-first (IEEE 802.3: POLY = 0xEDB88320, RES = 0xDEBB20E3).
  *  - reflect = 0: MSB-first (POLY in normal form, e.g. 0x04C11DB7).
- *  - init (DMA start or host CTRL[6]) loads 0xFFFFFFFF if init_ones else 0.
+ *  - init (DMA start, MRX sync or host CTRL[6]) loads 0xFFFFFFFF if init_ones else 0.
  *  - match = (crc == RES): residue check over data + received FCS.
  *  - fcs = crc ^ (xorout_ones ? ~0 : 0) arranged in transmit byte order in
  *    fcs[7:0], fcs[15:8], ...: LSB byte first when reflect = 1, MSB byte first
@@ -33,7 +33,7 @@ module crc32_unit (
     output wire [31:0] res,
     output wire [31:0] val,
     // configuration taps
-    output wire [1:0]  src,          // 0 off, 1 DMA-A, 2 DMA-B
+    output wire [1:0]  src,          // 0 off, 1 DMA-A, 2 DMA-B, 3 MRX
     output wire        append_fcs,
     // stream
     input  wire        dma_init,     // attached DMA started

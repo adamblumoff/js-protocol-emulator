@@ -22,6 +22,7 @@ project:
     - "crc32_unit.v"
     - "dma_engine.v"
     - "logic_analyzer.v"
+    - "manchester_rx.v"
     - "mem_subsys.v"
     - "protocore_top.v"
 

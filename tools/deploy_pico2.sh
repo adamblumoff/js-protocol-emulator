@@ -6,6 +6,7 @@
 #   tools/deploy_pico2.sh --stage 1           copy, then run stage 1 (1|2|3|4|all)
 #   tools/deploy_pico2.sh --stage all --no-copy --port /dev/ttyACM0
 #
+#   --alt-pins uses GP16..19 for uio0..3 and GP12..15 for uio4..7
 # Files: isa_constants.py, rp2350_driver.py, bench_firmware.py, bench_suite.py (to the
 # board's root). The exit status is the bench result (0 = every check passed).
 # Requires mpremote (pip install mpremote); MPREMOTE overrides the command.
@@ -20,7 +21,7 @@ copy=1
 alt_pins=0
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
