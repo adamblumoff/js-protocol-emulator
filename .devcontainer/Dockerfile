@@ -26,7 +26,7 @@ ARG VERIBLE_VERSION=v0.0-4318-g18044dc8
 ARG VERIBLE_SHA256=b8a949679a10ee2f469c2966e251ff9e39c738938897691e92cbdedc89f7e88d
 RUN curl -fsSL "https://github.com/chipsalliance/verible/releases/download/$VERIBLE_VERSION/verible-$VERIBLE_VERSION-linux-static-x86_64.tar.gz" -o /tmp/verible.tgz && \
     echo "$VERIBLE_SHA256  /tmp/verible.tgz" | sha256sum -c - && \
-    tar -xzf /tmp/verible.tgz -C /usr/local --strip-components=1 && rm /tmp/verible.tgz
+    tar -xzf /tmp/verible.tgz -C /usr/local --strip-components=1 --no-overwrite-dir && rm /tmp/verible.tgz
 
 RUN git clone -b ${TT_SUPPORT_TOOLS_BRANCH} https://github.com/TinyTapeout/tt-support-tools /ttsetup/tt-support-tools
 COPY .devcontainer/copy_tt_support_tools.sh /ttsetup/
