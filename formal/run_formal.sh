@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-export PATH="$HOME/.local/opt/oss-cad-suite/bin:$PATH"
+export PATH="$PATH:${OSS_CAD_SUITE:-$HOME/.local/opt/oss-cad-suite}/bin"
 mkdir -p runs
 shopt -s nullglob
 configs=( *.sby )

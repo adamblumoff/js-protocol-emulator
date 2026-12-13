@@ -58,11 +58,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Install simulation and bench tools
+      # Ubuntu 26.04 ships Verilator 5.032, which flags function-local CRC temporaries as BLKSEQ.
+      - &cad-tools
+        uses: YosysHQ/setup-oss-cad-suite@c7845bc0d335c8076aa22047e85972caa8a916df # v4.1.0
+        with:
+          version: '2026-12-13'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install bench dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y iverilog verilator
-          python -m pip install pytest==8.4.2 PyYAML mpy-cross numpy pyusb
+          verilator --version
+          iverilog -V
+          python -m pip install -r tests_py/requirements.txt
       - name: Verify generated ISA and Pico firmware
         run: |
           python tools/gen_isa.py
@@ -75,10 +81,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - uses: YosysHQ/setup-oss-cad-suite@853bb54f52246aa8fb4fab963f104cfb6676197a # v4
-        with:
-          version: '2026-12-09'
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - *cad-tools
       - run: bash formal/run_formal.sh
       - uses: actions/upload-artifact@v7
         if: failure()

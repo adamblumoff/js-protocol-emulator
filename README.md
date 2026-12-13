@@ -83,14 +83,18 @@ A Pico 2 acts as host and protocol peer for a Tang Primer 25K FPGA. The FPGA sub
 
 ## Verification
 
-Install Icarus Verilog, Verilator and the OSS CAD Suite for RTL and formal work. From a Python virtual environment, run the following checks. NumPy and PyUSB are only needed for the DL16 transport tests and new captures.
+CI uses [OSS CAD Suite 2026-12-13](https://github.com/YosysHQ/oss-cad-suite-build/releases/tag/2026-12-13) for lint, bench simulation and formal checks. Verilator 5.032 reports false `BLKSEQ` warnings for temporary variables in the CRC function. Use the pinned suite to reproduce CI with all warnings enabled.
+
+Install Icarus Verilog separately for cocotb so it uses your virtual environment’s Python. In a fresh Python 3.12 environment, set `OSS_CAD_SUITE` to the extracted suite directory and run the following commands from the repository root.
 
 ```sh
-python -m pip install -r test/requirements.txt PyYAML mpy-cross numpy pyusb
+python -m pip install -r test/requirements.txt -r tests_py/requirements.txt
 python tools/gen_bench_firmware.py --check
-python -m pytest -q tests_py -k 'not test_sram_fpga_shim_matches_ihp_macro_model and not soak'
+PATH="$OSS_CAD_SUITE/bin:$PATH" python -m pytest -q tests_py -k 'not test_sram_fpga_shim_matches_ihp_macro_model and not soak'
 (cd test && make COCOTB_TEST_FILTER="'^(?!.*test_lockstep_random_differential)'" && python -m cocotb_tools.check_results results.xml)
-bash formal/run_formal.sh
+PATH="$OSS_CAD_SUITE/bin:$PATH" bash formal/run_formal.sh
 ```
+
+The dev container sets `OSS_CAD_SUITE` and preinstalls both environments. Skip the pip command and use `/ttsetup/bench/bin/python` for pytest. The default environment keeps Tiny Tapeout’s own Python dependencies for layout and cocotb.
 
 The [test workflow](.github/workflows/test.yaml) also regenerates the ISA files and checks for differences. The commands above exclude the long randomized SRAM comparison and soak tests. The [formal tasks](formal/) cover engine stalls, FIFOs, bit processing, CRC, memory arbitration and pad safety. The [mutation report](formal/mutation_report.json) records the faults tested against a specific RTL revision.
