@@ -39,7 +39,7 @@ These results are from a separate Tang 25K and Pico 2 run with alternate pins. T
 
 ### Ethernet receiver stress test
 
-On the same logic-level bench, the dual-window receiver delivered 36,831 of 40,000 valid frames intact. The [fixed-phase receiver](../info.md#10base-t-transceiver) delivered all 30,000 rotating ARP requests and all 10,000 mixed frames (1,000 per length at 64, 65, 96, 127, 128, 129, 192, 240, 255 and 256 bytes including FCS). The second sample phase recovered 97 of the 40,000. A separate sweep received every length from 64 to 256 bytes and rejected an oversized frame with a valid 256-byte prefix.
+On the same logic-level bench, the dual-window receiver delivered 36,831 of 40,000 valid frames intact. The [fixed-phase receiver](../ethernet.md#fixed-phase-fallback) delivered all 30,000 rotating ARP requests and all 10,000 mixed frames (1,000 per length at 64, 65, 96, 127, 128, 129, 192, 240, 255 and 256 bytes including FCS). The second sample phase recovered 97 of the 40,000. A separate sweep received every length from 64 to 256 bytes and rejected an oversized frame with a valid 256-byte prefix.
 
 The host rearmed between frames. This measures isolated reception at 10 Mb/s on the pins. It does not establish sustained throughput or twisted-pair performance. In separate trials, all 500 bad FCS inputs were rejected and all 500 good controls passed. Stretching half-cell 162 by 25 ns still caused 5 misses in 512 trials, down from 43. The [regression](../../tests_py/test_bench_suite.py) replays the first 254 transition intervals of an earlier failure with a modeled tail.
 
@@ -47,7 +47,7 @@ A separate drift experiment rounded a −100 ppm target period to 8.33 ns Pico t
 
 ### Queued Manchester receiver
 
-The [new receiver](../info.md#10base-t-transceiver) ran on the 40 MHz Tang Primer 25K with a Pico 2 driving RD at logic level. The [FPGA build](../../fpga/tang25k/README.md#results) adds 436 LUT4s and 216 flip-flops with no increase in block RAM. The archived VCDs above predate this build.
+The [new receiver](../info.md#10base-t-transceiver) ran on the 40 MHz Tang Primer 25K with a Pico 2 driving RD at logic level. Adding the queue cost 436 LUT4s and 216 flip-flops in that build, with no increase in block RAM. See the [rising-edge reference image](../../fpga/tang25k/README.md#rising-edge-reference-image) for FPGA resource use. The archived VCDs above predate this build.
 
 - All 40,000 isolated frames in the same workload matched byte for byte. All 193 sizes from 64 through 256 bytes passed. Both out-of-range sizes and the oversized input with a valid prefix were rejected. All 500 good and 500 corrupted FCS controls were classified correctly.
 - At a 9.6 µs gap the fixed-phase driver delivered the first frame alone in each of 12 trials per burst type. The hardware queue delivered every frame in order in 112 trials each of two 64-byte frames, two 256-byte frames and eight 64-byte frames. The [regression](../../tests_py/test_bench_suite.py) also exercises wrap, queue exhaustion and concurrent reads.

@@ -1,18 +1,20 @@
 # ProtoCore v2
 
-ProtoCore is a programmable I/O chip for the Jane Street Protocol Emulator ASIC Competition. It targets a 40 MHz clock and an 8 × 4 tile footprint on Tiny Tapeout IHP 130 nm CMOS5L. A host loads small programs over SPI. All eight bidirectional pins remain available for the protocols those programs implement.
+ProtoCore lets you change the wire protocol after fabrication. A host loads programs over a dedicated SPI port. Four independent state machines can then sample pins, drive outputs and exchange bytes without involving the host in each transfer. All eight bidirectional pins are available to those programs.
 
-**Features frozen for tapeout.** See the [verification record and release checklist](docs/tapeout.md) for the ASIC configuration, evidence and remaining checks.
-
-The [UART-to-SPI bridge](tools/bench_suite.py) shows why the engines can share data. Once configured, the first engine receives a byte, the second clocks it onto SPI, and the third timestamps MOSI transitions. The host can read the results afterward.
+The [FPGA bridge demo](tools/bench_suite.py) sends `Bridge!\n` into a UART at 1 Mb/s. SM0 receives each byte. SM1 pulls it directly from SM0’s receive FIFO and shifts it out on SPI at 2.5 MHz. SM2 watches the same MOSI signal internally, leaving SM3 free.
 
 ```text
-UART RX ──► SM0 ── linked FIFO ──► SM1 ──► MOSI / SCK
-                                   │
-                                   └── pin tap ──► SM2 ── DMA-B ──► timestamps
+UART RX (uio0) ──► SM0 RX FIFO ──► SM1 ──► MOSI (uio1) and SCK (uio2)
+                                    ▲        │
+                   MISO (uio3) ─────┘        └─ MOSI tap ─► SM2 ─► DMA-B ─► SRAM
 ```
 
-[Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md) · [Read the datasheet](docs/info.md)
+After the transfer, the bench checks the eight output bytes, the target’s eight replies and the spacing of MOSI edges within each byte. Changing SM1’s program and pin configuration changes the output protocol. The [RTL and gate test](test/test.py) uses the same linked FIFO and edge sniffer to forward UART to UART.
+
+ProtoCore targets 40 MHz in 8 × 4 Tiny Tapeout tiles on IHP 130 nm CMOS5L for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). The frozen design passed local timing, precheck and directed gate simulation. The [verification record](docs/tapeout.md) details the remaining electrical warnings and release checks.
+
+[Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Read the datasheet](docs/info.md) · [Look up an instruction](docs/ISA.md) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md)
 
 ## Write a pulse protocol in five minutes
 
@@ -30,7 +32,7 @@ The first command prints eight instructions. The second loads them into the cycl
 High ticks [2, 6, 2]
 ```
 
-The protocol uses one FIFO byte per symbol. A zero holds the pin high for two ticks, a one for six. The pin idles low between symbols. Here is the complete [program](examples/pulse.pasm).
+Each FIFO byte carries one symbol in bit 0. A zero holds the pin high for two ticks, a one for six. The pin idles low between symbols. Here is the complete [program](examples/pulse.pasm).
 
 ```asm
 .wrap_target
@@ -50,9 +52,11 @@ idle:   SET PINS, 0
 3. Each `SET` costs one tick plus the delay in brackets. The long path lowers the pin during the jump with `side 0`. The short path falls through to `idle`.
 4. Change `[5]` to `[3]` and rerun `python -m examples.pulse`. The middle pulse now lasts four clocks, or 100 ns at 40 MHz. Restore `[5]` before running the example test.
 
-For a board program, put the source in `firmware/` and run `python tools/gen_bench_firmware.py`. The [Pico driver](tools/rp2350_driver.py) provides `upload`, `configure`, `enable` and `put`. Pass `bank=0` to `upload` to write just SM0's bank. Omitting the bank broadcasts to all four.
+For a board program, put the source in `firmware/` and run `python tools/gen_bench_firmware.py`. The [Pico driver](tools/rp2350_driver.py) provides `upload`, `configure`, `enable` and `put`. For this eight-word program, `bank=0` selects SM0 alone. Omitting the bank broadcasts to all four. See the [board example](docs/info.md#how-to-test) for a complete UART transmission.
 
 ## What is on the chip
+
+UART framing, SPI clock phase and I²C bus sequencing live in [firmware](firmware/). Hardware handles operations that would otherwise consume several instructions per bit, such as updating a CRC or inserting a stuffed bit. Two engines can share instruction space when a protocol needs more code. The [USB device](firmware/usb_ls_device.pasm) uses both pairs, one for line timing and one for packet decisions.
 
 | Block | What a program can use |
 |---|---|
@@ -66,14 +70,16 @@ See the [generated ISA](docs/ISA.md), [cycle semantics](spec/semantics.md) and [
 
 ## What the bench demonstrates
 
-The Tang Primer 25K runs the ASIC RTL with FPGA memory in place of the two IHP SRAM macros. A Pico 2 runs the host driver and plays the protocol peers. The [archived DL16 traces](docs/captures/README.md) predate the latest driver changes. Recheck them with `python tools/check_captures.py`.
+A Pico 2 acts as host and protocol peer for a Tang Primer 25K FPGA. The FPGA substitutes block RAM for the ASIC SRAM macros. The [capture notes](docs/captures/README.md) distinguish eight archived DL16 traces from later board runs. Replay the traces with `python tools/check_captures.py`.
 
-| Protocol | Evidence and limits |
+| Program | What the bench established |
 |---|---|
-| UART, I²C and PS/2 | The Pico PIO bench and DL16 both verified all 29 UART bytes in each direction at 1 Mb/s. The I²C trace includes NACK and ACK. The PS/2 trace includes a deliberately bad parity bit. |
-| SPI and bridge | Measured SCK is 625 kHz at divider 8 and 2.5 MHz at divider 2. All four modes passed at dividers 16, 8, 4, 2 and 1. The DL16 measured 5 MHz at divider 1. |
-| Low-speed USB | The Pico-host capture includes a descriptor request and a repeated DATA1 after a withheld ACK. Host software services SETUP requests. Physical Linux enumeration remains unverified. |
-| 10BASE-T | The [Manchester receiver](docs/info.md#10base-t-transceiver) queues up to eight 64-byte frames or two 256-byte frames. Sustained throughput depends on how fast the host drains the queue. The pins require an external line interface for twisted pair. |
+| [UART](firmware/uart_rx.pasm) | The archived trace shows `ProtoCor` in both directions at 1 Mb/s, 8N1. A later run verified all 29 bytes each way with the Pico and DL16. |
+| [SPI controller](firmware/spi_master.pasm) | All four modes passed at five divider settings from 312.5 kHz to 5 MHz. The archived SPI and bridge traces show 625 kHz and 2.5 MHz. A later DL16 run measured 5 MHz. The application controls chip select. |
+| [I²C controller](firmware/i2c_master.pasm) | The write-only program waits for clock stretching and reports ACK or NACK per byte. The capture shows a NACK at address `0x52`, then a successful three-byte write. |
+| [PS/2 receiver](firmware/ps2_rx.pasm) | The trace includes two copies of scan code `0x5A`, one with deliberately bad parity and one with correct parity. |
+| [Low-speed USB](firmware/usb_ls_device.pasm) | The Pico requested a descriptor and withheld an ACK. The device repeated the DATA1 packet. Host software services SETUP requests. Enumeration on a physical PC remains unverified. |
+| [10BASE-T](docs/info.md#10base-t-transceiver) | The archived trace shows an ARP request and reply with valid frame checksums. Later tests exercised [queued reception](docs/ethernet.md) at logic level. Twisted-pair operation needs an external line interface and remains unverified. |
 
 ## Verification
 
@@ -82,9 +88,9 @@ Install Icarus Verilog, Verilator and the OSS CAD Suite for RTL and formal work.
 ```sh
 python -m pip install -r test/requirements.txt PyYAML mpy-cross numpy pyusb
 python tools/gen_bench_firmware.py --check
-python -m pytest -q tests_py -k 'not test_sram_fpga_shim_matches_ihp_macro_model'
-(cd test && make COCOTB_TEST_FILTER="'^(?!.*test_lockstep_random_differential)'")
+python -m pytest -q tests_py -k 'not test_sram_fpga_shim_matches_ihp_macro_model and not soak'
+(cd test && make COCOTB_TEST_FILTER="'^(?!.*test_lockstep_random_differential)'" && python -m cocotb_tools.check_results results.xml)
 bash formal/run_formal.sh
 ```
 
-The [test workflow](.github/workflows/test.yaml) also regenerates the ISA files and checks for differences. The commands above exclude the long randomized SRAM comparison and differential soak. The [formal tasks](formal/) cover engine stalls, FIFOs, bit processing, CRC, memory arbitration and pad safety. The [mutation report](formal/mutation_report.json) records the faults tested against a specific RTL revision.
+The [test workflow](.github/workflows/test.yaml) also regenerates the ISA files and checks for differences. The commands above exclude the long randomized SRAM comparison and soak tests. The [formal tasks](formal/) cover engine stalls, FIFOs, bit processing, CRC, memory arbitration and pad safety. The [mutation report](formal/mutation_report.json) records the faults tested against a specific RTL revision.

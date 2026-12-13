@@ -1,45 +1,57 @@
 # ProtoCore v2 tapeout record
 
-**Feature freeze · 12 December 2026 · Local signoff passed with electrical warnings**
-
-The revised layout met the 40 MHz target and passed all 10 local Tiny Tapeout prechecks and all 11 directed gate tests. The release checklist below separates these local results from the official remote workflow and competition submission.
-
-The candidate is the design identified by [these SHA-256 hashes](asic-inputs.sha256). From the repository root, run `sha256sum --check docs/asic-inputs.sha256`. This covers the project description, RTL, generated ISA header, SRAM abstract, layout configuration and power scripts. CI checks the same list. A matching digest identifies the inputs only.
-
-Reopen the design for a reproducible functional defect, a physical signoff failure or a shuttle requirement. Record the failing case, make the smallest correction and rerun the affected checks. Any change to a build input requires a reviewed manifest update and fresh layout evidence. Additional protocols, optional FPGA experiments and throughput tuning can wait until after submission.
+**Local signoff passed with electrical warnings.** The [frozen design at a0e3b29](https://github.com/adamblumoff/js-protocol-emulator/commit/a0e3b295f40d912664cd15ce931703398e568418) met the 25 ns clock constraint at all three extracted corners. All 10 local Tiny Tapeout prechecks and all 11 directed gate tests passed. Fanout and transition warnings remain open. The [release checklist](#release-checklist) tracks the official workflow and submission separately.
 
 ## What will be fabricated
 
-The [project definition](../info.yaml) selects `tt_um_adamblumoff_protocore`, 8 × 4 tiles on IHP SG13CMOS5L, with a 40 MHz target (25 ns). The Tiny Tapeout template measures 1724.16 × 710.64 µm. The [layout configuration](../src/config.json) places two 256 × 16 IHP SRAMs alongside the logic. One stores packets and the other stores analyzer samples.
+The [project definition](../info.yaml) selects `tt_um_adamblumoff_protocore`, an 8 × 4 tile design on IHP SG13CMOS5L. The 1724.16 × 710.64 µm template holds four programmable engines and two 256 × 16 SRAMs. One SRAM buffers packets. The other records pin activity so a program can capture a trace while moving data.
 
-Four engines each have 32 programmable instructions. Pairing two engines trades parallelism for 64 instructions. A program can wait on an edge, branch on a bit, change pin direction, hold a level for a chosen interval and pass data to another engine without host intervention. The [pulse example](../examples/pulse.pasm) encodes two pulse widths using ordinary instructions. The [bridge test](../test/test.py) runs reception, transmission and observation concurrently. These examples illustrate how to add behavior after fabrication. See the [ISA](ISA.md), [cycle semantics](../spec/semantics.md) and [datasheet](info.md).
+The [pulse example](../examples/pulse.pasm) needs eight instructions on one engine. The [bridge](../firmware/bridge_sniffer.pasm) runs three engines concurrently. The [USB device](../firmware/usb_ls_device.pasm) instead pairs the engines to run two 64-word programs. All three use the same [instruction set](ISA.md) and [timing rules](../spec/semantics.md).
 
-The ASIC reads its instruction banks combinationally and samples Manchester input on rising edges. Leave `PC_FPGA_IMEM` and `PC_MRX_DDR` undefined. The optional Tang build uses block RAM and both clock edges. Its trace recorder and timing margins apply only to that build.
+The ASIC reads instructions combinationally and samples Manchester input on rising edges. The optional [Tang experiments](../fpga/tang25k/README.md) use block RAM for instructions and both clock edges for sampling. Their timing margins and extra trace recorder apply only to the FPGA. The ASIC build leaves `PC_FPGA_IMEM` and `PC_MRX_DDR` undefined.
 
 ## Verification approach
 
-1. **Observe the external contract.** The [cocotb tests](../test/test.py) configure the chip through its SPI pins. The [Python simulator](../tools/iss.py) sees the same inputs. After reset the harness checks output data and output enables every cycle, including unknown or floating values. Independent protocol monitors also check the wire behavior. This catches cases where the model and RTL agree on the same wrong encoding.
-2. **Check invariants and reachability.** [SymbiYosys tasks](../formal/) cover FIFO ordering, stalled engines, bit transforms, CRC, memory arbitration, DMA restart and pad safety. Cover traces show that selected situations occur. Bounded checks only establish behavior within their depth. The [mutation report](../formal/mutation_report.json) is historical evidence for the revision it names.
-3. **Cross-check with physical pins.** A Tang Primer 25K and Pico 2 exercised the protocol programs. The [DL16 captures](captures/README.md) can be decoded independently of the simulator. They come from earlier FPGA builds. The Pico USB exchange and simulated enumeration leave physical PC enumeration unverified. Ethernet used logic-level Manchester. Cable interoperability, analog margins and sustained lossless reception remain unverified.
-4. **Repeat at gate level.** Use the final routed netlist, the PDK cell models and the functional SRAM model with the same pin-level checks. This tests synthesis and integration. Extracted static timing analysis separately checks whether paths meet the clock constraints.
+We checked the design at four levels. Each answers a different question.
 
-AI assistance included RTL and firmware work, test development, analysis of captured failures, running the physical flow and drafting documentation. The checks above provide independently inspectable evidence. A shared modeling mistake can still escape a differential test.
+1. **Do the pins implement the protocol?** The [cocotb harness](../test/test.py) configures the chip over SPI and feeds the same inputs to the [Python simulator](../tools/iss.py). On every clock after reset it compares output values and output enables and rejects unknown or floating values. Independent monitors decode the wires to catch mistakes shared by both implementations. For example, the UART bridge test decodes each forwarded byte and checks the sniffer’s timestamps against observed output edges.
+2. **What happens at the boundaries?** The [formal tasks](../formal/) check FIFO ordering, stalled engines, bit transforms, CRC, memory arbitration, DMA restart and pad safety. Cover traces exercise cases such as a simultaneous pop and push on a full FIFO. Bounded checks establish behavior only to their specified depth. The [mutation report](../formal/mutation_report.json) records fault injection on the revision it names.
+3. **Can we reproduce a board failure?** A Pico 2 and Tang Primer 25K exposed ambiguous Manchester transitions. The [replay test](../tests_py/test_bench_suite.py) feeds [five captured inputs](../tests_py/data/ethernet_140mhz.txt) through the simulator and FPGA RTL. The default sampler rejects all five. With `prefer_early=True` it recovers the expected bytes and valid checksums on all five. Other clock patterns can favor the default, so the option stays off. The [capture notes](captures/README.md) distinguish these experiments from the archived DL16 traces.
+4. **Did implementation preserve behavior and meet timing?** We repeated the directed tests on the routed netlist using PDK cell models and a functional SRAM model. This zero-delay simulation checks logic and integration. Static timing analysis uses extracted wire delays and cell libraries to check setup and hold.
+
+The local run passed 140 Python and toolchain tests, 16 formal tasks and the same 11 directed tests at RTL and gate level, with no skips in either directed run. Generated ISA and firmware files matched their sources. The [reproduction commands](../README.md#verification) exclude soak tests and the randomized SRAM comparison.
+
+**Limits of the evidence.** The board runs used FPGA hardware. USB enumeration was simulated and the bench used a Pico host. Enumeration on a physical PC, Ethernet over twisted pair, analog margins and sustained lossless reception remain unverified.
+
+## Why the first layout failed
+
+The [first layout at 1a0f9c9](https://github.com/adamblumoff/js-protocol-emulator/commit/1a0f9c9d4084b3cfc56ee39b62cb36d17375fd91) passed all 11 directed gate tests and all 10 prechecks. Extracted timing still found 65 failing paths from `reg_wr_en` to the SM2 transmit FIFO at the slow corner. Worst setup slack was −1.799 ns.
+
+Planning underestimated the capacitance of long wires. We used the first layout’s extracted wires to set the Metal2–Metal4 planning estimate to 0.190 fF/µm. Only `LAYERS_RC` changed in the resolved [configuration](../src/config.json). The RTL, 25 ns clock target, margins, extraction rules and checks stayed the same.
+
+## Revised layout results
+
+The local build used the Tiny Tapeout `ttihp27a` flow and LibreLane 3.1.0rc1. The table gives the worst slack after routing and parasitic extraction. Positive values indicate remaining time under the model.
+
+| Corner | Voltage | Temperature | Setup slack | Hold slack |
+|---|---:|---:|---:|---:|
+| Fast | 1.32 V | −40 °C | +15.691 ns | +0.061 ns |
+| Typical | 1.20 V | 25 °C | +13.465 ns | +0.224 ns |
+| Slow | 1.08 V | 125 °C | +7.935 ns | +0.532 ns |
+
+**Electrical warnings.** No capacitance violations remained. Ten nets exceeded the library fanout limit of eight, with 9–13 loads including antenna diodes. Ten slow-corner transition warnings affected three nets. The worst transition was 2.877 ns against a 2.507 ns library limit. Paths through all three drivers had positive modeled slack, but the transitions exceed the characterized range. The flow treats these warnings as nonfatal. No waiver was applied.
+
+**Routing and power.** Global routing finished with zero overflow. Detailed routing reported zero DRC errors and zero antenna violations. Magic found no illegal overlaps and LVS matched. The [Metal4 stripe extension](../librelane_plugin_sram_pdn.py) connected both SRAMs to the grid. Final IR analysis confirmed that each macro’s `VDD!` and `VDDARRAY!` connect to VPWR and `VSS!` to VGND. Worst modeled drops were 0.191 mV on VPWR and 0.224 mV on VGND.
+
+**Artifact checks.** The 10 local prechecks included KLayout SG13CMOS5L DRC, pin placement, boundary, layer and Verilog syntax checks. The GDS, LEF and netlist used for verification matched the final routed artifacts byte for byte. From the repository root, `sha256sum --check docs/asic-inputs.sha256` verifies the [19 build inputs](asic-inputs.sha256). Only `src/config.json` changed among those inputs between layouts.
+
+## AI assistance
+
+AI tools helped write RTL, firmware, tests and documentation, analyze captured failures and run the physical flow. We used independent protocol decoders, formal properties, board measurements and extracted timing to check results that a simulator and RTL could both get wrong.
 
 ## Release checklist
 
-The first local layout used [commit 1a0f9c9](https://github.com/adamblumoff/js-protocol-emulator/commit/1a0f9c9d4084b3cfc56ee39b62cb36d17375fd91). Its slow-corner setup check failed on 65 paths from `reg_wr_en` to the SM2 transmit FIFO, with worst slack of −1.799 ns. All 11 directed gate tests passed on that layout. Functional simulation does not check extracted wire delays.
+The feature set is frozen. Reopen the design only for a reproducible defect, signoff failure or shuttle requirement. Any changed build input needs a reviewed manifest update and fresh layout evidence.
 
-The original planning estimates understated the load on long wires. The revised configuration sets the Metal2–Metal4 planning capacitance to 0.190 fF/µm, based on the first layout's extracted wires. Only `LAYERS_RC` changed in the resolved configuration. The clock, timing margins, extraction rules, RTL and checks are unchanged.
-
-- [x] Verified all 19 ASIC inputs against the revised local build and its manifest. Only `src/config.json` differs from the original 19 inputs.
-- [x] Tiny Tapeout generated the user configuration and accepted the datasheet structure.
-- [x] Generated ISA and firmware match their sources. All 11 directed RTL tests and 16 formal tasks passed. The randomized differential soak was excluded.
-- [x] Local placement, clock tree and global routing completed. Global routing ended with zero overflow. The antenna recheck after diode insertion found zero violating nets and pins.
-- [x] The [Metal4 stripe extension](../librelane_plugin_sram_pdn.py) ran for both SRAMs. OpenROAD confirmed VPWR and VGND connectivity after template application.
-- [x] Both local layouts finished detailed routing with zero router DRC errors and zero antenna violations. LVS matched and Magic reported no illegal overlaps. The final IR-drop reports confirmed connected VPWR and VGND shapes, including both supplies and ground on each SRAM.
-- [x] The revised layout passed extracted setup and hold at 25 ns in all three corners. Worst setup slack was +7.935 ns at the slow corner. Worst hold slack was +0.061 ns at the fast corner.
-- [x] Reviewed the revised layout's electrical reports. No capacitance violations remain. Ten nets exceed the library fanout limit of eight when antenna diodes are included. Ten slow-corner transition warnings affect three nets. The worst transition is 2.877 ns against a 2.507 ns library limit. Timing paths through all three drivers have positive modeled slack, but these transitions exceed the characterized range.
-- [x] Local LibreLane hardening succeeded for the revised layout. All 10 local Tiny Tapeout prechecks passed on both layouts, including KLayout SG13CMOS5L DRC, pin placement, boundary, layer and Verilog syntax checks.
-- [x] All 11 directed gate tests passed on the revised netlist, with the same test names as the RTL run and no skips. The GDS, LEF and netlist used for verification matched the final routed artifacts byte for byte.
-- [ ] Confirm the [official Tiny Tapeout workflow](../.github/workflows/gds.yaml) on the exact submission revision. Archive the run URL, commit, tool versions, timing reports, GDS, LEF, netlist and precheck report together.
-- [ ] Confirm the public repository includes all sources, examples, tests, captures and this write-up. Submit its link by **18 January 2027, 23:59 AoE**. See the [competition FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/#submission-and-judging).
+- [ ] Confirm the [official Tiny Tapeout workflow](../.github/workflows/gds.yaml) on the submission revision. Archive the run URL, commit, tool versions, timing reports, GDS, LEF, netlist and precheck report together.
+- [ ] Check that the public repository includes the sources, examples, tests, captures and verification write-up. Submit its link by **18 January 2027, 23:59 AoE** under the [competition rules](https://blog.janestreet.com/protocol-emulator-asic-competition/#submission-and-judging).

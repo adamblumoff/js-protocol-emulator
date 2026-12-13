@@ -312,7 +312,7 @@ The bench sends the known message in both directions independently. SPI uses eig
 engine ticks per bit, giving 625 kHz at divider 8 and 2.5 MHz for the bridge at divider 2.
 
 Stage 4 uses the Pico as a logic-level USB host and Ethernet peer. It does not
-establish Linux enumeration or twisted-pair operation. The [Ethernet driver](../../docs/info.md#10base-t-transceiver)
+establish Linux enumeration or twisted-pair operation. The [Ethernet driver](../../docs/ethernet.md)
 probes for the hardware receive queue. Older images use SM1 and SM2 to sample RD
 and SM3 to detect idle. The bench prints which receiver supplied a valid frame. Do not connect another active host while the Pico is
 driving the bus.
