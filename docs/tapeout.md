@@ -1,6 +1,8 @@
 # ProtoCore v2 tapeout record
 
-**Feature freeze · 12 December 2026 · Physical signoff pending**
+**Feature freeze · 12 December 2026 · Local signoff passed with electrical warnings**
+
+The revised layout met the 40 MHz target and passed all 10 local Tiny Tapeout prechecks and all 11 directed gate tests. The release checklist below separates these local results from the official remote workflow and competition submission.
 
 The candidate is the design identified by [these SHA-256 hashes](asic-inputs.sha256). From the repository root, run `sha256sum --check docs/asic-inputs.sha256`. This covers the project description, RTL, generated ISA header, SRAM abstract, layout configuration and power scripts. CI checks the same list. A matching digest identifies the inputs only.
 
@@ -25,14 +27,19 @@ AI assistance included RTL and firmware work, test development, analysis of capt
 
 ## Release checklist
 
-These results apply to the frozen inputs. Keep the [official Tiny Tapeout workflow](../.github/workflows/gds.yaml) and its artifacts tied to the exact submission revision.
+The first local layout used [commit 1a0f9c9](https://github.com/adamblumoff/js-protocol-emulator/commit/1a0f9c9d4084b3cfc56ee39b62cb36d17375fd91). Its slow-corner setup check failed on 65 paths from `reg_wr_en` to the SM2 transmit FIFO, with worst slack of −1.799 ns. All 11 directed gate tests passed on that layout. Functional simulation does not check extracted wire delays.
 
+The original planning estimates understated the load on long wires. The revised configuration sets the Metal2–Metal4 planning capacitance to 0.190 fF/µm, based on the first layout's extracted wires. Only `LAYERS_RC` changed in the resolved configuration. The clock, timing margins, extraction rules, RTL and checks are unchanged.
+
+- [x] Verified all 19 ASIC inputs against the revised local build and its manifest. Only `src/config.json` differs from the original 19 inputs.
 - [x] Tiny Tapeout generated the user configuration and accepted the datasheet structure.
 - [x] Generated ISA and firmware match their sources. All 11 directed RTL tests and 16 formal tasks passed. The randomized differential soak was excluded.
 - [x] Local placement, clock tree and global routing completed. Global routing ended with zero overflow. The antenna recheck after diode insertion found zero violating nets and pins.
 - [x] The [Metal4 stripe extension](../librelane_plugin_sram_pdn.py) ran for both SRAMs. OpenROAD confirmed VPWR and VGND connectivity after template application.
-- [ ] Complete detailed routing. Check final route violations, antennas, slew, capacitance and the 14 fanout violations reported after global routing. Verify extracted setup and hold at fast, typical and slow corners at 25 ns.
-- [ ] Confirm both SRAM supplies and ground connect in the final layout, the IR-drop report shows connected VPWR and VGND shapes, and layout versus schematic (LVS) matches. Review any overlap markers against the physical SRAM layout.
-- [ ] Pass the Tiny Tapeout GDS flow and precheck, including KLayout DRC, pin placement, boundary and layer checks. The early power check runs before stripe extension and Magic DRC is disabled for the SRAM. Neither is evidence of a clean final layout.
-- [ ] Pass gate-level simulation on the same artifact. Archive the run URL, commit, tool versions, timing reports, GDS, LEF, netlist and precheck report together.
+- [x] Both local layouts finished detailed routing with zero router DRC errors and zero antenna violations. LVS matched and Magic reported no illegal overlaps. The final IR-drop reports confirmed connected VPWR and VGND shapes, including both supplies and ground on each SRAM.
+- [x] The revised layout passed extracted setup and hold at 25 ns in all three corners. Worst setup slack was +7.935 ns at the slow corner. Worst hold slack was +0.061 ns at the fast corner.
+- [x] Reviewed the revised layout's electrical reports. No capacitance violations remain. Ten nets exceed the library fanout limit of eight when antenna diodes are included. Ten slow-corner transition warnings affect three nets. The worst transition is 2.877 ns against a 2.507 ns library limit. Timing paths through all three drivers have positive modeled slack, but these transitions exceed the characterized range.
+- [x] Local LibreLane hardening succeeded for the revised layout. All 10 local Tiny Tapeout prechecks passed on both layouts, including KLayout SG13CMOS5L DRC, pin placement, boundary, layer and Verilog syntax checks.
+- [x] All 11 directed gate tests passed on the revised netlist, with the same test names as the RTL run and no skips. The GDS, LEF and netlist used for verification matched the final routed artifacts byte for byte.
+- [ ] Confirm the [official Tiny Tapeout workflow](../.github/workflows/gds.yaml) on the exact submission revision. Archive the run URL, commit, tool versions, timing reports, GDS, LEF, netlist and precheck report together.
 - [ ] Confirm the public repository includes all sources, examples, tests, captures and this write-up. Submit its link by **18 January 2027, 23:59 AoE**. See the [competition FAQ](https://blog.janestreet.com/protocol-emulator-asic-competition/#submission-and-judging).

@@ -27,9 +27,19 @@
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 25,
 
-  "//": "Hold/setup slack margins and post-GRT repair/timing closure across all PVT corners.",
-  "//": "GRT wire-RC estimates sit ~7.6 ns ahead of post-RCX slow-corner STA on high-fanout nets, so 8.0/8.5 ns margins",
-  "//": "force setup resizing on the critical u_top.g_eng[2].u_eng.wide and imem_addr paths without bloating utilization.",
+  "//": "Placement and routing estimates only. Extracted wires longer than 600 um on the frozen",
+  "//": "design measured about 0.19 fF/um. Use that estimate for Metal2 through Metal4.",
+  "//": "Retain the technology LEF resistances (kOhm/um) and Metal1 values. Signoff uses extracted SPEF.",
+  "LAYERS_RC": {
+    "*": {
+      "Metal1": { "res": 0.00084375, "cap": 0.000068784 },
+      "Metal2": { "res": 0.000515, "cap": 0.00019 },
+      "Metal3": { "res": 0.000515, "cap": 0.00019 },
+      "Metal4": { "res": 0.000515, "cap": 0.00019 }
+    }
+  },
+
+  "//": "Retain the setup and hold margins and post-global-route repair across all three corners.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "PL_RESIZER_SETUP_SLACK_MARGIN": 8.0,
   "PL_RESIZER_SETUP_MAX_BUFFER_PCT": 5,
