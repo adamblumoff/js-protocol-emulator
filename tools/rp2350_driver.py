@@ -1659,13 +1659,13 @@ class CanController:
             words = self.drv.sram_read(0, first >> 1, (first % 2 + new + 1) >> 1)
             self._buf += struct.pack("<%dH" % len(words), *words)[first % 2:first % 2 + new]
             self._read = status["count"]
-        room = self._room()
-        if not status["busy"]:
-            if room:        # the window was full
-                self._base, self._read = (self._base + self._read) % CAN_RING, 0
-                self.drv.dma_setup("B", CAN_PARSE_SM, False, self._base, room)
+        if not status["busy"]:      # the window was full
+            self._base, self._read = (self._base + self._read) % CAN_RING, 0
+            if not self._room():    # step over the frame waiting to be sent
+                self._base = (self._tx_at + 16) % CAN_RING
+            self.drv.dma_setup("B", CAN_PARSE_SM, False, self._base, self._room())
         elif new:
-            self.drv.write_reg(isa.GLOBAL_REGS["DMA_B_LEN"], (self._read + room) & 0x3FF)
+            self.drv.write_reg(isa.GLOBAL_REGS["DMA_B_LEN"], (self._read + self._room()) & 0x3FF)
 
     def poll_rx(self, own=False):
         """Next valid frame as (ident, data, extended, remote, dlc), or None. Frames this

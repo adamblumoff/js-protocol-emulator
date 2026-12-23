@@ -62,7 +62,7 @@ The Tang Primer 25K ran the frozen RTL at 40 MHz. The Pico 2 was the host, the s
 | Frames each way | 150 of 150 | 150 of 150 | 150 of 150 | 150 of 150 |
 | Forced arbitration, chip to can2040 | 50 of 50 | 50 of 50 | 50 of 50 | 50 of 50 |
 | Forced arbitration, can2040 to chip | 200 of 200 | 200 of 200 | 200 of 200 | 200 of 200 |
-| Arbitration lost by chip, can2040 | 21, 29 | 23, 27 | 26, 24 | 15, 8 |
+| Arbitration lost by chip, can2040 | 21, 29 | 23, 27 | 26, 24 | 17, 8 |
 
 can2040 counted no parse errors and every frame arrived once and in order. The frames mix both identifier lengths, remote frames and 0 to 8 data bytes. This is a functional check. It says nothing about CAN signal levels, long cables, clock error or sustained load.
 
