@@ -43,6 +43,7 @@ The programs in `firmware/` use the same instruction set. Counts are in 16-bit w
 | `usb_ls_device` | 2 × 64 | USB link and packet handling |
 | `eth_10baset_tx` | 17 | Manchester output from the host FIFO |
 | `eth_10baset_trx` | 2 × 32 | Transmit and fallback receive programs |
+| `can` | 64 + 7 + 32 | CAN 2.0A/B node: arbitration, ACK, CRC-15 |
 
 ### 10BASE-T transceiver
 
@@ -77,11 +78,12 @@ assert sent
 
 Probe `uio0` with a logic analyzer set to 1 Mb/s, 8N1. Expect idle high, a low start bit, alternating data bits beginning with one, then a high stop bit. Each bit lasts 1 µs. The decoded byte is `0x55`.
 
-For a single program, run `python tools/asm.py firmware/uart_tx.pasm` to inspect the instructions. For files with multiple programs, use `python tools/gen_bench_firmware.py` to rebuild the board images. The driver provides `UsbLsDevice` and `Eth10BaseTTrx` for these multi-program images. The repository README includes a hardware-free example and verification instructions.
+For a single program, run `python tools/asm.py firmware/uart_tx.pasm` to inspect the instructions. For files with multiple programs, use `python tools/gen_bench_firmware.py` to rebuild the board images. The driver provides `UsbLsDevice`, `Eth10BaseTTrx` and `CanController` for these multi-program images. The repository README includes a hardware-free example and verification instructions.
 
 ## External hardware
 
 - **Host** — The Tiny Tapeout demo board supplies the clock, reset and host SPI through its RP2350.
 - **I²C and PS/2** — Use pull-ups on the selected pins, for example 4.7 kΩ to 3.3 V.
 - **Low-speed USB** — The example uses D− on `uio0` and D+ on `uio1`, each through 27 Ω, with a 1.5 kΩ pull-up from D− to 3.3 V. Physical PC enumeration remains unverified.
+- **CAN** — Connect a 3.3 V transceiver with TXD on `uio0` and RXD on `uio1`. This program has run in simulation only. See `docs/can.md` for its limits.
 - **10BASE-T** — The pins carry logic-level Manchester signals. Twisted pair requires a line driver enabled while `uio0` drives, a receiver that holds `uio1` low at idle and suitable magnetics. A MagJack alone lacks the driver and receiver. Modules exposing only SPI, MII or RMII cannot connect directly. Cable operation remains unverified.

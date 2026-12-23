@@ -58,6 +58,8 @@ For a board program, put the source in `firmware/` and run `python tools/gen_ben
 
 UART framing, SPI clock phase and I²C bus sequencing live in [firmware](firmware/). Hardware handles operations that would otherwise consume several instructions per bit, such as updating a CRC or inserting a stuffed bit. Two engines can share instruction space when a protocol needs more code. The [USB device](firmware/usb_ls_device.pasm) uses both pairs, one for line timing and one for packet decisions.
 
+The [CAN node](docs/can.md) was added after the RTL was frozen, with no hardware change. It arbitrates, acknowledges and retransmits at up to 1 Mb/s. It has run in simulation but not yet on a board.
+
 | Block | What a program can use |
 |---|---|
 | Four pin engines | Each has 32 × 16-bit instruction memory, eight-entry TX and RX FIFOs, side-set, delays and hardware loops. Pair SM0+1 or SM2+3 for 64 instructions. |

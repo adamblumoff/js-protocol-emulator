@@ -40,6 +40,9 @@ from tools.asm import assemble_programs  # noqa: E402
 from tools import rp2350_driver as usbdrv  # noqa: E402
 from tools.rp2350_driver import ethernet_words  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "test"))
+from can_node import CanNode  # noqa: E402
+
 GATES = os.environ.get("GATES") == "yes"
 CLK_NS = 20
 G = isa.GLOBAL_REGS
@@ -1933,3 +1936,90 @@ async def test_eth_10baset_bidirectional(dut):
     dut._log.info(f"10BASE-T TX: ARP reply {len(octets)} octets (preamble+SFD+60+FCS), "
                   f"50 ns half bits, no gaps, FCS {octets[-4:].hex()}, TP_IDL {idle * 25} ns")
     await chip.finish("10base-t")
+
+
+class RecordedWrites(usbdrv.ProtoCoreDriver):
+    """Collects the register writes of a synchronous host driver for replay over SPI."""
+
+    def __init__(self):
+        self.writes = []
+
+    def write_reg(self, addr, value):
+        self.writes.append((addr, [value]))
+
+    def write_burst(self, addr, values):
+        self.writes.append((addr, list(values)))
+
+    async def replay(self, chip):
+        writes, self.writes = self.writes, []
+        for addr, values in writes:
+            await chip.burst(addr, values)
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_can_arbitration_ack_and_retry(dut):
+    """CAN at 1 Mb/s against an independent node. The node wins arbitration, the chip
+    acknowledges its frame, and the chip's own 29-bit frame goes out on the next try."""
+    chip = await start(dut)
+    chip.half = 2
+    chip.set_uio(2, 2)
+    drv = RecordedWrites()
+    can = usbdrv.CanController(drv, assemble_programs(FIRMWARE / "can.pasm"))
+    await chip.write(G["SYS_CFG"], isa.field("SYS_CFG", "SRAM_EN", 1))
+    await chip.write(G["SRAM_ADDR"], 0)
+    await chip.burst(G["SRAM_DATA"], [0] * 32)     # no unwritten words in the readback
+    can.start(1000000)
+    await drv.replay(chip)
+
+    node = CanNode(40)
+
+    def transmits(pads):
+        assert pads[2] & 0xfe == 0, f"only TXD may be driven, uio_oe={pads[2]:02x}"
+    chip.watchers.append(transmits)
+
+    async def bus():
+        while True:
+            await chip.tick()
+            level = node.tx & (chip.pads[1] | ~chip.pads[2]) & 1
+            chip.set_uio(2, level << 1)
+            node.step(level)
+    wires = cocotb.start_soon(bus())
+
+    async def result():
+        for _ in range(100):
+            value = await chip.get(0)
+            if value is not None:
+                return value
+        raise AssertionError("the transmit engine reported nothing")
+
+    await chip.tick(500)
+    can.send(0x1555AAAA, b"\xc3\x00", extended=True)
+    await drv.replay(chip)
+    await chip.tick(24)
+    node.send(0x123, b"\x5a")
+    assert await result() == usbdrv.CAN_LOST
+    can._attempt()
+    await drv.replay(chip)
+    outcome = await result()
+    assert outcome == usbdrv.CAN_ACKED, (outcome, node.results, node.errors)
+    await chip.tick(12 * 40)
+    assert not node.errors, node.errors
+    assert node.results == ["ack"], "the chip acknowledges the frame that beat it"
+    assert node.received == [(0x123, b"\x5a", False, False), (0x1555AAAA, b"\xc3\x00", True, False)]
+
+    count = (await chip.read(G["DMA_B_CUR"])) & 0x3ff
+    await chip.write(G["SRAM_ADDR"], usbdrv.CAN_RX_BASE >> 1)
+    await chip.tick(12)
+    words = [await chip.read(G["SRAM_DATA"]) for _ in range((count + 1) // 2)]
+    ring = [b for w in words for b in (w & 255, w >> 8)][:count]
+    frames = []
+    while ring:
+        size = usbdrv.can_record_length(ring) or 0
+        frame = usbdrv.can_decode(ring[:size]) if 0 < size <= len(ring) else None
+        frames += [frame] if frame else []
+        ring = ring[size if frame else 1:]
+    assert frames == [(0x123, b"\x5a", False, False, 1, False),
+                      (0x1555AAAA, b"\xc3\x00", True, False, 2, True)]
+    wires.cancel()
+    await chip.finish("can")
+

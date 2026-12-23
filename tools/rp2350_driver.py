@@ -1327,3 +1327,287 @@ class Eth10BaseTTrx:
     def la_capture(self):
         """After LA_DONE: the captured [(pins, ticks)] runs from the trigger on."""
         return la_runs(self.drv.la_read())
+
+
+# ====================================================================== CAN 2.0 node
+# Host side of firmware/can.pasm at 40 MHz. uio0 = TXD, uio1 = RXD of a transceiver.
+CAN_TX_SM, CAN_LINK_SM, CAN_PARSE_SM = 0, 2, 3    # SM0+SM1 pair, SM2, SM3
+CAN_TXD, CAN_RXD, CAN_IDLE, CAN_SENDING, CAN_SOF = 0, 1, 8, 9, 10    # virtual pins, 8 = uo_out[1]
+CAN_FLAG_GO = 0
+CAN_CLOCK_HZ, CAN_TICKS = 40000000, 40            # transmit ticks per bit
+CAN_TX_BASE, CAN_RX_BASE, CAN_RX_LEN = 0, 16, 496    # bank-0 bytes
+CAN_POLY = 0x4599
+CAN_ACKED, CAN_NO_ACK, CAN_LOST, CAN_BUS_ERROR = 0, 128, 3, 4    # results of one attempt
+
+
+def _can_table():
+    table = []
+    for n in range(16):
+        crc = n << 11
+        for _ in range(4):
+            crc = (crc << 1 & 0x7FFF) ^ (CAN_POLY if crc & 0x4000 else 0)
+        table.append(crc)
+    return table
+
+
+_CAN_TABLE = _can_table()
+
+
+def can_crc(data):
+    """CRC-15/CAN over whole bytes. Leading zero bits leave the register at zero, so a
+    frame may be padded on the left."""
+    crc = 0
+    for b in data:
+        crc = (crc << 4 & 0x7FFF) ^ _CAN_TABLE[crc >> 11 ^ b >> 4]
+        crc = (crc << 4 & 0x7FFF) ^ _CAN_TABLE[crc >> 11 ^ b & 15]
+    return crc
+
+
+def _can_header(ident, dlc, extended, remote):
+    """SOF through DLC, right aligned in 3 (11-bit) or 5 (29-bit) bytes."""
+    if extended:
+        value = (ident >> 18) << 27 | 3 << 25 | (ident & 0x3FFFF) << 7
+    else:
+        value = ident << 7
+    return (value | int(remote) << 6 | dlc).to_bytes(5 if extended else 3, "big")
+
+
+def can_tx_bytes(ident, data=b"", extended=False, remote=False, dlc=None):
+    """The transmit engine's bytes for one frame: lead-in ones, a 0, SOF .. data."""
+    dlc = len(data) if dlc is None else dlc
+    if not 0 <= ident < (1 << 29 if extended else 1 << 11):
+        raise ValueError("invalid CAN identifier")
+    if not 0 <= dlc <= 8 or (len(data) if remote else len(data) != dlc):
+        raise ValueError("invalid CAN data length")
+    head = bytearray(_can_header(ident, dlc, extended, remote))
+    if not extended:
+        head[0] |= 0xF0
+    return bytes(head) + bytes(data)
+
+
+def can_record_length(buf):
+    """Length of the receive record at the start of `buf`: 0 if no record starts here,
+    None if more bytes are needed to tell."""
+    if buf[0] >> 3 != 31:
+        return 0
+    head = 3
+    if len(buf) < head:
+        return None
+    if buf[2] & 0x40:
+        head = 6
+        if len(buf) < head:
+            return None
+        if buf[3] >> 5:
+            return 0
+    last = buf[head - 1]
+    dlc = last >> 1 & 15
+    if last & 0x20 or dlc > 8 or (head == 6 and last & 0x40):
+        return 0
+    return head + (0 if last & 0x80 else dlc) + 3
+
+
+def can_decode(record):
+    """One complete record -> (ident, data, extended, remote, dlc, own), or None if the
+    count, the CRC or the delimiter is wrong."""
+    extended = bool(record[2] & 0x40)
+    head = 6 if extended else 3
+    ident = (record[0] & 7) << 8 | record[1]
+    if extended:
+        ident = ident << 18 | (record[2] >> 1 & 31) << 13 | record[3] << 8 | record[4]
+    last = record[head - 1]
+    remote, dlc = bool(last & 0x80), last >> 1 & 15
+    # count (7 bits), data, CRC (15), delimiter: the last byte holds seven bits
+    size = 0 if remote else dlc
+    tail = int.from_bytes(bytes(record[head:-1]), "big") << 7 | record[-1]
+    data = (tail >> 16 & (1 << 8 * size) - 1).to_bytes(size, "big") if size else b""
+    crc = can_crc(_can_header(ident, dlc, extended, remote) + data)
+    if (record[-1] >> 7 or tail >> 16 + 8 * size != (size + 1) << 3 | 7 or
+            tail & 0xFFFF != crc << 1 | 1):
+        return None
+    return ident, data, extended, remote, dlc, bool(last & 1)
+
+
+def can_ack_delay(div):
+    """Ticks to add before driving the ACK slot, so it never starts inside the CRC
+    delimiter. The delimiter is sampled ten ticks before the slot. The parser then takes
+    14 clocks and the transmit engine at least six ticks."""
+    return max(0, (4 * div - 14 + div - 1) // div)
+
+
+def can_start_plan(programs, bitrate=500000):
+    """Load and start the node. programs = assemble_programs(can.pasm)."""
+    div, rest = divmod(CAN_CLOCK_HZ, CAN_TICKS * bitrate)
+    if rest or not 1 <= div <= 25:
+        raise ValueError("bit rate must be 1 MHz / n, n = 1..25")
+    g = isa.GLOBAL_REGS
+    f = isa.field
+    tx, link, parse = programs["tx"], programs["link"], programs["parse"]
+    t, k, p = CAN_TX_SM, CAN_LINK_SM, CAN_PARSE_SM
+
+    def r(sm, name):
+        return isa.sm_reg(sm, isa.SM_REGS[name])
+
+    def image(prog, size):
+        return list(prog.words) + [0] * (size - len(prog.words))
+
+    tx_words = image(tx, 2 * isa.IMEM_DEPTH)
+    tx_words[tx.labels["ack"]] |= can_ack_delay(div) << 8
+    half = CAN_TICKS * div // 2
+    tx_loop = tx.wrap_bot | tx.wrap_top << 6
+    bit = link.labels["bit"]
+    crc = 64 | 14 << 8
+    return [
+        ("w", g["CTRL"], 0),
+        ("w", g["SYS_CFG"], f("SYS_CFG", "SRAM_EN", 1) | f("SYS_CFG", "PAIR01", 1)),
+        ("w", g["IMEM_ADDR"], 0),
+        ("burst", g["IMEM_DATA"], tx_words + image(link, isa.IMEM_DEPTH) +
+         image(parse, isa.IMEM_DEPTH)),
+        ("w", g["OD_MASK"], 0),
+        ("w", g["PIN_OWNER_LO"], t << 2 * CAN_TXD),
+        ("w", g["PIN_OWNER_HI"], k << 2 * (CAN_IDLE - 8) | t << 2 * (CAN_SENDING - 8) |
+         p << 2 * (CAN_SOF - 8)),
+        ("w", r(t, "CLKDIV"), div),
+        ("w", r(t, "CLKFRAC"), 0),
+        ("w", r(t, "EXECCTRL"), tx.labels["init"] * 65),
+        ("w", r(t, "PINCTRL"), CAN_TXD | CAN_RXD << 4 | CAN_SENDING << 8 | CAN_RXD << 12),
+        ("w", r(t, "BTU_CFG"), 5 << 2 | 32 | crc | 1 << 13),
+        ("w", r(t, "BTU_CFG2"), 0x100),
+        ("w", r(t, "CRC_POLY"), CAN_POLY),
+        ("w", r(t, "CRC_INIT"), 0),
+        ("w", r(t, "SHIFTCTRL"), 0x003),
+        ("w", r(k, "CLKDIV"), half | 1 << 15),                    # resync on RXD falling
+        ("w", r(k, "CLKFRAC"), half // 2 << 8),
+        ("w", r(k, "EXECCTRL"), link.labels["end"] * 65),
+        ("w", r(k, "PINCTRL"), CAN_RXD << 4 | CAN_IDLE << 8),
+        ("w", r(k, "BTU_CFG"), 5 << 2 | 32 | 1 << 13),
+        ("w", r(k, "BTU_CFG2"), 0x100),
+        ("w", r(k, "SHIFTCTRL"), 1 | 1 << 2),                     # autopush every bit
+        ("w", r(p, "CLKDIV"), 1),
+        ("w", r(p, "CLKFRAC"), 0),
+        ("w", r(p, "EXECCTRL"), parse.labels["start"] * 65 | 3 << 12 | 1 << 14),
+        ("w", r(p, "PINCTRL"), CAN_SOF - 6 | CAN_SENDING << 4 | CAN_SOF << 8 | CAN_IDLE << 12),
+        ("w", r(p, "BTU_CFG"), crc | 1 << 13),
+        ("w", r(p, "BTU_CFG2"), 0x100),
+        ("w", r(p, "CRC_POLY"), CAN_POLY),
+        ("w", r(p, "CRC_INIT"), 0),
+        ("w", r(p, "CRC_RES"), CAN_POLY),
+        ("w", r(p, "SHIFTCTRL"), 3 | 1 << 5),                     # autopull every bit
+        ("w", g["IRQ_REG"], 0x0FFF),
+        ("w", g["CTRL"], (1 << t | 1 << k | 1 << p) * 0x11),
+        # The loops are set after the restart (restart enters at wrap_bot). Each engine
+        # repeats its first instruction until then. The parser goes first: it must not
+        # spend the link's two wake bits on that.
+        ("w", r(p, "EXECCTRL"), parse.labels["body"] | parse.labels["last"] << 6 |
+         3 << 12 | 1 << 14),
+        ("w", r(k, "SHIFTCTRL"), 0x105),
+        ("w", r(k, "EXECCTRL"), bit * 65),
+        ("w", r(t, "SHIFTCTRL"), 0x203),
+        ("w", r(t, "EXECCTRL"), tx_loop),
+    ]
+
+
+class CanController:
+    """CAN 2.0A/B node. poll_tx() and poll_rx() never block."""
+
+    def __init__(self, drv, programs):
+        self.drv = drv
+        self.programs = programs
+        self._tx = None
+
+    def start(self, bitrate=500000):
+        self.idle_pc = self.programs["link"].labels["bit"]
+        self._tx = None
+        self._buf = bytearray()
+        self.drv.dma_abort("A")
+        self.drv.dma_abort("B")
+        for op, addr, value in can_start_plan(self.programs, bitrate):
+            (self.drv.write_reg if op == "w" else self.drv.write_burst)(addr, value)
+        self._arm_rx()
+
+    @property
+    def sending(self):
+        return self._tx is not None
+
+    # -------------------------------------------------------------- transmit
+    def send(self, ident, data=b"", extended=False, remote=False, dlc=None, attempts=16):
+        """Start sending one frame. Poll poll_tx() for the outcome. The frame is sent
+        again after every lost arbitration, and up to `attempts` times without an ACK."""
+        if self._tx is not None:
+            raise RuntimeError("a CAN frame is already being sent")
+        frame = can_tx_bytes(ident, data, extended, remote, dlc)
+        padded = frame + b"\0" * (len(frame) & 1)
+        self.drv.sram_write(0, CAN_TX_BASE >> 1, struct.unpack("<%dH" % (len(padded) // 2), padded))
+        self._tx = [len(frame), attempts]    # length, attempts left
+        self.tx_results = {}
+        self._attempt()
+
+    def _attempt(self):
+        self.drv.dma_setup("A", CAN_TX_SM, True, CAN_TX_BASE, self._tx[0])
+        self.drv.write_reg(isa.GLOBAL_REGS["IRQ_REG"], 1 << (12 + CAN_FLAG_GO))
+
+    def poll_tx(self):
+        """None while pending, True once acknowledged, False when out of attempts.
+        tx_results counts the outcomes of this frame by code (CAN_ACKED .. CAN_BUS_ERROR)."""
+        if self._tx is None:
+            return None
+        result = self.drv.get(CAN_TX_SM)
+        if result is None:
+            return None
+        self.tx_results[result] = self.tx_results.get(result, 0) + 1
+        if result != CAN_LOST:
+            self._tx[1] -= 1
+        if result != CAN_ACKED and self._tx[1] > 0:
+            self._attempt()
+            return None
+        self._tx = None
+        return result == CAN_ACKED
+
+    # -------------------------------------------------------------- receive
+    def _arm_rx(self):
+        self.drv.dma_setup("B", CAN_PARSE_SM, False, CAN_RX_BASE, CAN_RX_LEN)
+        self._read = 0
+
+    def _between_frames(self):
+        pc = self.drv.read_reg(isa.sm_reg(CAN_LINK_SM, isa.SM_REGS["PC_STATE"])) >> 8
+        return pc < self.idle_pc
+
+    def _fetch(self):
+        """Move new ring bytes to the buffer. Returns the DMA count."""
+        count = self.drv.dma_status("B")["count"]
+        if count > self._read:
+            first = CAN_RX_BASE + self._read
+            words = self.drv.sram_read(0, first >> 1, ((CAN_RX_BASE + count + 1) >> 1) - (first >> 1))
+            raw = struct.pack("<%dH" % len(words), *words)
+            self._buf += raw[first & 1:(first & 1) + count - self._read]
+            self._read = count
+        return count
+
+    def poll_rx(self, own=False):
+        """Next valid frame as (ident, data, extended, remote, dlc), or None. Frames this
+        node sent are skipped unless own=True, which appends the own flag to the tuple."""
+        quiet = self._between_frames()
+        count = self._fetch()
+        # Quiet on both sides of the count: every byte of the last frame is in.
+        quiet = self._between_frames() and quiet
+        if count == CAN_RX_LEN or (quiet and count > CAN_RX_LEN // 2):
+            # The engine's FIFO holds eight more bytes while the channel is stopped.
+            self.drv.dma_abort("B")
+            self._fetch()
+            self._arm_rx()
+        buf = self._buf
+        while buf:
+            size = can_record_length(buf)
+            if size is None or size > len(buf):
+                if not quiet:
+                    return None
+                size = 0    # cut short by an error
+            frame = can_decode(buf[:size]) if size else None
+            if frame is None:
+                self._buf = buf = buf[1:]
+                continue
+            self._buf = buf = buf[size:]
+            if own:
+                return frame
+            if not frame[5]:
+                return frame[:5]
+        return None
