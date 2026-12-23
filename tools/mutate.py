@@ -105,6 +105,57 @@ module mutation_spi_tb;
     check(reply == {8'h03, 5'd0, second}, "OUT_SECOND_SLICE");
   endtask
 
+  // Manchester frames on uio1 for the queued Ethernet receiver. A bit is four clocks,
+  // plus one after every `stretch` bits to model a slow transmitter.
+  integer line_bits = 0, stretch = 0;
+  reg [31:0] fcs;
+
+  task automatic line_bit(input logic value);
+    uio_in[1] = !value;
+    cycles(2);
+    uio_in[1] = value;
+    cycles(2);
+    line_bits = line_bits + 1;
+    if (stretch != 0 && line_bits % stretch == 0) cycles(1);
+  endtask
+
+  task automatic line_byte(input logic [7:0] value);
+    for (int i = 0; i < 8; i++) begin
+      line_bit(value[i]);
+      fcs = (fcs >> 1) ^ ((fcs[0] ^ value[i]) ? 32'hEDB88320 : 32'd0);
+    end
+  endtask
+
+  // `size` counts the four FCS bytes. Byte n carries n, except for the EtherType.
+  task automatic ethernet_frame(input integer size, input logic [15:0] ethertype,
+                                input logic good_fcs);
+    logic [31:0] check_bits;
+    for (int i = 0; i < 7; i++) line_byte(8'h55);
+    line_byte(8'hd5);
+    fcs = 32'hffffffff;
+    for (int i = 0; i < size - 4; i++)
+      line_byte(i == 12 ? ethertype[15:8] : i == 13 ? ethertype[7:0] : i[7:0]);
+    check_bits = ~fcs ^ {31'd0, !good_fcs};
+    for (int i = 0; i < 4; i++) line_byte(check_bits[8 * i +: 8]);
+    uio_in[1] = 1;
+    cycles(12);
+    uio_in[1] = 0;
+    cycles(60);
+  endtask
+
+  task automatic receiver_on(input logic [15:0] ethertype, input logic filter);
+    spi_write(`REG_SYS_CFG, 16'h0001);
+    spi_write(`REG_CRC32_CTRL, 16'h005f);       // receiver, IEEE 802.3
+    spi_write(`REG_MRX_TYPE, ethertype);
+    spi_write(`REG_MRX_CTRL, {8'hd5, 6'b0001_00, filter, 1'b1});
+  endtask
+
+  task automatic expect_head(input logic [15:0] value, input string property_name);
+    spi_read(`REG_MRX_HEAD, reply);
+    check(reply == value, property_name);
+    spi_write(`REG_MRX_HEAD, 16'd1);            // release it
+  endtask
+
   initial begin
     cycles(3);
     rst_n = 1;
@@ -205,6 +256,39 @@ module mutation_spi_tb;
         cycles(1);
         check(uio_oe == 0 && uio_out == 0, "PAD_RESET_RELEASES");
       end
+      "mrx_valid": begin                        // {present, ready, valid, 0, block, length}
+        receiver_on(16'd0, 0);
+        ethernet_frame(64, 16'h0800, 1);
+        ethernet_frame(64, 16'h0800, 0);
+        ethernet_frame(63, 16'h0800, 1);
+        expect_head({4'b1110, 3'd0, 9'd64}, "MRX_GOOD_FRAME");
+        expect_head({4'b1100, 3'd1, 9'd64}, "MRX_BAD_FCS");
+        expect_head({4'b1100, 3'd2, 9'd63}, "MRX_RUNT");
+      end
+      "mrx_queue": begin
+        receiver_on(16'd0, 0);
+        ethernet_frame(130, 16'h0800, 1);       // blocks 0 to 2
+        for (int i = 0; i < 6; i++) ethernet_frame(64, 16'h0800, 1);
+        spi_read(`REG_MRX_DROPS, reply);
+        check(reply == 16'd1, "MRX_FULL_QUEUE_DROPS");
+        expect_head({4'b1110, 3'd0, 9'd130}, "MRX_LONG_FRAME");
+        expect_head({4'b1110, 3'd3, 9'd64}, "MRX_POP_FREES_EVERY_BLOCK");
+      end
+      "mrx_filter": begin
+        receiver_on(16'h0806, 1);
+        ethernet_frame(64, 16'h0906, 1);
+        ethernet_frame(64, 16'h0800, 1);
+        ethernet_frame(64, 16'h0806, 1);
+        spi_read(`REG_MRX_FILTERED, reply);
+        check(reply == 16'd2, "MRX_FILTER_COUNTS");
+        expect_head({4'b1110, 3'd0, 9'd64}, "MRX_FILTER_PASSES_MATCH");
+      end
+      "mrx_drift": begin
+        receiver_on(16'd0, 0);
+        stretch = 250;                          // 0.1 %, ten times the IEEE limit
+        ethernet_frame(64, 16'h0800, 1);
+        expect_head({4'b1110, 3'd0, 9'd64}, "MRX_TRACKS_DRIFT");
+      end
       default: $fatal(1, "unknown +case=%s", test_name);
     endcase
     $display("ORACLE PASS %s", test_name);
@@ -293,6 +377,25 @@ MUTANTS = (
            "protocore_top.v", "run_eff[own] & (od_reg[p] ? ~raw_v : raw_oe)",
            "(od_reg[p] ? (run_eff[own] & ~raw_v) : raw_oe)",
            "protocore_safety", "bmc"),
+    Mutant("M21", "manchester_rx", "Mark a frame with a bad checksum as valid",
+           "manchester_rx.v", "valid = residue_ok && end_ok", "valid = end_ok",
+           "spi", "mrx_valid"),
+    Mutant("M22", "manchester_rx", "Accept a frame below the minimum length",
+           "manchester_rx.v", "!overflow && count >= 64", "!overflow && count >= 14",
+           "spi", "mrx_valid"),
+    Mutant("M23", "manchester_rx", "Overwrite unread frames when the queue is full",
+           "manchester_rx.v", "if (full || (pending && !slot)) missed",
+           "if (pending && !slot) missed",
+           "spi", "mrx_queue"),
+    Mutant("M24", "manchester_rx", "Release one block whatever the frame length",
+           "manchester_rx.v", "head <= head + {2'd0,front[7:6]} + 1'b1", "head <= head + 1'b1",
+           "spi", "mrx_queue"),
+    Mutant("M25", "manchester_rx", "Compare only the low EtherType byte",
+           "manchester_rx.v", "(count == 12 && octet != ethertype[15:8])", "1'b0",
+           "spi", "mrx_filter"),
+    Mutant("M26", "manchester_rx", "Never correct the sampling phase",
+           "manchester_rx.v", "timer <= early ? 2 : late ? 4 : 3;", "timer <= 3;",
+           "spi", "mrx_drift"),
 )
 
 
