@@ -1,7 +1,16 @@
 name: gds
 
+# A build takes about four hours. Run it on main when something that shapes the layout
+# changes, and by hand on the commit to submit.
 on:
   push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'info.yaml'
+      - 'librelane_plugin_sram_pdn.py'
+      - 'odb_stripes.py'
+      - '.github/workflows/gds.yaml'
   workflow_dispatch:
 
 jobs:

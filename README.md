@@ -14,7 +14,18 @@ After the transfer, the bench checks the eight output bytes, the target’s eigh
 
 ProtoCore targets 40 MHz in 8 × 4 Tiny Tapeout tiles on IHP 130 nm CMOS5L for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). The frozen design passed local timing, precheck and directed gate simulation. The [verification record](docs/tapeout.md) details the remaining electrical warnings and release checks.
 
-[Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Read the datasheet](docs/info.md) · [Look up an instruction](docs/ISA.md) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md)
+[Add a protocol](#new-protocols-on-a-frozen-chip) · [Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Read the datasheet](docs/info.md) · [Look up an instruction](docs/ISA.md) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md)
+
+## New protocols on a frozen chip
+
+The design has been frozen since 13 December 2026. These programs came later and change nothing in the layout.
+
+| Program | What it adds | Tested |
+|---|---|---|
+| [CAN 2.0 node](docs/can.md) | Sends and receives 11 and 29-bit frames at up to 1 Mb/s. Arbitration, CRC-15, bit stuffing and the ACK all run on the chip. | Simulator, RTL and routed netlist |
+| [I²C with reads](firmware/i2c_transfer.pasm) | Register reads with a repeated start at 100 and 400 kHz, clock stretching and NACK handling. | Simulator, RTL and routed netlist |
+
+CAN is the harder test of the architecture. A receiver must check a checksum and answer within one bit time, and a sender must notice a lost bit before the next one starts. The chip contains no CAN controller. The program combines the stuffing unit, a programmable CRC, clock recovery and four engines that signal each other. Neither program has run on a board yet.
 
 ## Write a pulse protocol in five minutes
 
@@ -57,8 +68,6 @@ For a board program, put the source in `firmware/` and run `python tools/gen_ben
 ## What is on the chip
 
 UART framing, SPI clock phase and I²C bus sequencing live in [firmware](firmware/). Hardware handles operations that would otherwise consume several instructions per bit, such as updating a CRC or inserting a stuffed bit. Two engines can share instruction space when a protocol needs more code. The [USB device](firmware/usb_ls_device.pasm) uses both pairs, one for line timing and one for packet decisions.
-
-The [CAN node](docs/can.md) was added after the RTL was frozen, with no hardware change. It arbitrates, acknowledges and retransmits at up to 1 Mb/s. It has run in simulation but not yet on a board.
 
 | Block | What a program can use |
 |---|---|
