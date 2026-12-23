@@ -1994,10 +1994,13 @@ async def test_can_arbitration_ack_and_retry(dut):
         raise AssertionError("the transmit engine reported nothing")
 
     await chip.tick(500)
+    node.send(0x100, bytes(range(8)))       # keeps the bus busy while the chip queues its frame
+    node.send(0x123, b"\x5a")
+    while not node.busy:
+        await chip.tick()
     can.send(0x1555AAAA, b"\xc3\x00", extended=True)
     await drv.replay(chip)
-    await chip.tick(24)
-    node.send(0x123, b"\x5a")
+    assert not node.results, "both must wait for the same end of frame"
     assert await result() == usbdrv.CAN_LOST
     can._attempt()
     await drv.replay(chip)
@@ -2005,11 +2008,11 @@ async def test_can_arbitration_ack_and_retry(dut):
     assert outcome == usbdrv.CAN_ACKED, (outcome, node.results, node.errors)
     await chip.tick(12 * 40)
     assert not node.errors, node.errors
-    assert node.results == ["ack"], "the chip acknowledges the frame that beat it"
-    assert node.received == [(0x123, b"\x5a", False, False), (0x1555AAAA, b"\xc3\x00", True, False)]
+    assert node.results == ["ack", "ack"], "the chip acknowledges the frame that beat it"
+    assert node.received == [(0x100, bytes(range(8)), False, False), (0x123, b"\x5a", False, False), (0x1555AAAA, b"\xc3\x00", True, False)]
 
     count = (await chip.read(G["DMA_B_CUR"])) & 0x3ff
-    await chip.write(G["SRAM_ADDR"], usbdrv.CAN_RX_BASE >> 1)
+    await chip.write(G["SRAM_ADDR"], 0)
     await chip.tick(12)
     words = [await chip.read(G["SRAM_DATA"]) for _ in range((count + 1) // 2)]
     ring = [b for w in words for b in (w & 255, w >> 8)][:count]
@@ -2019,7 +2022,8 @@ async def test_can_arbitration_ack_and_retry(dut):
         frame = usbdrv.can_decode(ring[:size]) if 0 < size <= len(ring) else None
         frames += [frame] if frame else []
         ring = ring[size if frame else 1:]
-    assert frames == [(0x123, b"\x5a", False, False, 1, False),
+    assert frames == [(0x100, bytes(range(8)), False, False, 8, False),
+                      (0x123, b"\x5a", False, False, 1, False),
                       (0x1555AAAA, b"\xc3\x00", True, False, 2, True)]
     wires.cancel()
     await chip.finish("can")

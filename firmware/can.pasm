@@ -17,11 +17,16 @@
 ; RX bytes: one result per GO. 0 acknowledged, 128 no ACK, 3 read dominant while sending
 ; recessive (arbitration lost), 4 read recessive while sending dominant.
 ; Every path around the bit loop takes 40 ticks. tN is the tick within the bit.
-init:   SET PINS, 1
-        SET PINDIRS, 1
-rst:    SET Y, 0                ; the WAITs below are one-tick tests
-        SET X, 30               ; 95 passes of four ticks: 9.5 recessive bits
-        SET X_HI, 2
+; The next frame may start 11 recessive bits after an ACK slot. Without a dominant ACK the
+; recessive bits run from the CRC through the end of frame, so 17 are needed.
+init:   SET PINS, 1 [7]         ; let the other nodes end their ACK
+        SET PINDIRS, 1 [7]
+        SET X, 2                ; 99 passes of four ticks: 9.9 bits
+        SET X_HI, 3
+        JMP zero
+rst:    SET X, 2                ; 163 passes: 16.3 bits
+        SET X_HI, 5
+zero:   SET Y, 0                ; the WAITs below are one-tick tests
 poll:   WAIT 1 IRQ 9 TIMEOUT    ; END
         JMP FLAG noack
         WAIT 1 ABS 10 TIMEOUT   ; CRC good?
@@ -34,21 +39,18 @@ noack:  JMP PIN rec
         JMP rst
 rec:    JMP X-- poll
         WAIT 1 IRQ 8 TIMEOUT    ; GO
-        JMP FLAG nogo
+        JMP FLAG poll           ; look again within 26 bits
         IRQ BTU_RST
 lead:   OUT X, 1
         JMP X-- lead
         OUT X, 1 BTU side 1     ; SOF
-        SET Y, 16               ; the rest of the 11 bits, or join another node's SOF
-        SET Y_HI, 1
+        SET Y, 31               ; the rest of the last bit, or join another node's SOF
         JMP PIN join
         JMP lost                ; it came while the lead-in was removed: too late to join
 join:   WAIT 0 PIN 0 TIMEOUT
         SET Y, 15               ; CRC bits
         JMP FLAG drv
         JMP drv
-nogo:   SET X, 0
-        JMP poll
 .wrap_target
 nxt:    OUT X, 1 BTU [5]        ; t34
 drv:    MOV PINS, X             ; t0
@@ -65,9 +67,9 @@ ok:     OUT X, STUFF_FLUSH      ; t32: X = stuffed bit and flag, if one is due
         SET PINS, 1 [4]         ; t0 of the CRC delimiter
         SET DELAY_EXT, 15
         IN PINS, 1              ; t30 of the ACK slot
-        IRQ CLEAR 1 side 0      ; the receiver saw this frame too
-        IN NULL, 7
-        JMP rst
+        IRQ CLEAR 1 side 0 [7]  ; the receiver saw this frame too
+        IN NULL, 7 [7]
+        JMP init                ; about half a bit after the ACK slot
 crc:    OUT X, CRC_BIT          ; t35
         JMP drv [3]
 stf:    MOV X, X [1]            ; t34

@@ -20,19 +20,21 @@ PROGRAMS = assemble_programs(ROOT / "firmware" / "can.pasm")
 
 
 class BusDriver(host.ProtoCoreDriver):
-    """Register access that keeps the whole bus running, at a fast host's pace."""
+    """Register access that keeps the whole bus running. A fast host by default."""
+
+    pace = 20
 
     def __init__(self, bus, model):
         self.bus, self.model = bus, model
 
     def read_reg(self, addr):
         value = self.bus.tick(self.model, lambda: self.model.read_reg(addr))
-        self.bus.run(20)
+        self.bus.run(self.pace)
         return value
 
     def write_reg(self, addr, value):
         self.bus.tick(self.model, lambda: self.model.write_reg(addr, value))
-        self.bus.run(20)
+        self.bus.run(self.pace)
 
     def write_burst(self, addr, values):
         for value in values:
@@ -50,7 +52,6 @@ class Bus:
         self.nodes, self.bit = [], 40000000 // bitrate
         self.line = [1] * (delay + 1)
         self.noise = None
-        self.time, self.events = 0, {}
         self.models = [ProtoCoreCoreModel() for _ in range(chips)]
         self.chips = [host.CanController(BusDriver(self, m), PROGRAMS) for m in self.models]
         for chip in self.chips:
@@ -58,8 +59,6 @@ class Bus:
         self.nodes = nodes    # they stay off the bus until the chips are configured
 
     def tick(self, model=None, access=None):
-        self.time += 1
-        self.events.pop(self.time, int)()
         level = all(node.tx for node in self.nodes)
         for m in self.models:
             _, out, oe = m.pads
@@ -178,36 +177,36 @@ def test_can_arbitration(seed, ppm, delay, chips):
 
 
 @pytest.mark.parametrize("offsets,delay,sample", [
-    (range(-40, -20), 0, 0.875), (range(-4, 14), 8, 0.8), (range(14, 32), 8, 0.8),
+    (range(20), 0, 0.875), (range(18), 8, 0.8), (range(18, 36), 8, 0.8),
 ])
 def test_can_start_of_frame_alignment(offsets, delay, sample):
-    """Another node's SOF at every clock around our GO.
+    """Another node's SOF at every clock while the chip takes up its own frame.
 
     Twenty consecutive clocks cover every phase of the link's tick. One in the clock of
     the SOF edge used to put the ACK half a bit early, which a node sampling late sees in
-    the CRC delimiter. A SOF just after GO used to be joined half a bit late, too much
+    the CRC delimiter. A SOF during the lead-in used to be joined half a bit late, too much
     with 200 ns of transceiver delay."""
     node = CanNode(40, sample=sample)
     bus = Bus([node], delay=delay)
     chip = bus.chips[0]
-    bus.run(600)
-    begin = bus.time
-    chip.send(0x456, b"")
-    go = bus.time - 20 - begin      # the GO write, 20 clocks before send() returns
-    bus.settle([[()]])
-
-    def other():
-        node.phase = node.length    # its next bit starts now
-        node.send(0x423, b"")    # wins, and its first bit is recessive
-
+    transmitter = bus.models[0].engines[0]
+    bus.run(900)
     for offset in offsets:
         node.received.clear()
-        bus.run(500)
-        bus.events[bus.time + go + offset] = other
         chip.send(0x456, b"")
+        for _ in range(2000):
+            if (transmitter.pc, transmitter.x) == (PROGRAMS["tx"].labels["rec"], 4):
+                break               # 19 clocks before it takes the frame
+            bus.tick()
+        else:
+            raise AssertionError("the chip never picked up its frame")
+        bus.run(offset)
+        node.phase = node.length    # its next bit starts now
+        node.send(0x423, b"")       # wins, and its first bit is recessive
         got = [g[0] for g in bus.settle([[()]])[0]]
         assert not node.errors, (offset, node.errors)
         assert sorted(got) == sorted(n[0] for n in node.received) == [0x423, 0x456], offset
+        bus.run(500 + offset)
 
 
 @pytest.mark.parametrize("seed", range(2))
@@ -253,16 +252,42 @@ def test_can_recovers_from_noise(seed):
     assert [g[:2] for g in got] == [(0x111, b"clean"), (0x222, b"after")]
 
 
-def test_can_receive_ring_rearms_without_loss(monkeypatch):
-    """Back-to-back frames across several refills of a small DMA ring."""
-    monkeypatch.setattr(host, "CAN_RX_LEN", 48)
+def test_can_slow_host_misses_nothing(monkeypatch):
+    """Back-to-back frames while the host needs 12 us per register access. The receive count
+    passes 1023 on the way and the DMA keeps running."""
     node = CanNode(40)
     bus = Bus([node])
-    frames = [(0x100 + n, bytes([n]) * (n % 9)) for n in range(14)]
+    chip = bus.chips[0]
+    dma = bus.models[0].dma[1]
+    dma.cnt = chip._read = 900      # as after 900 received bytes
+    chip.drv.write_reg(host.isa.GLOBAL_REGS["DMA_B_LEN"], (900 + host.CAN_RX_WINDOW) & 1023)
+    monkeypatch.setattr(BusDriver, "pace", 500)
+    frames = [(0x100 + n, bytes([n]) * 8) for n in range(26)]
     for frame in frames:
         node.send(*frame)
-    got = bus.settle([[]], bits=3000)[0]
-    assert [g[:2] for g in got] == frames and not node.errors
+    got = bus.settle([[]], bits=6000)[0]
+    assert [g[:2] for g in got] == frames
+    assert node.results == ["ack"] * len(frames) and not node.errors
+
+
+def test_can_full_window_holds_senders_back(monkeypatch):
+    """When the host does not read, the chip stops acknowledging instead of losing frames,
+    and carries on once there is room. A frame it is sending itself is not overwritten."""
+    monkeypatch.setattr(host, "CAN_RX_WINDOW", 40)
+    node = CanNode(40)
+    bus = Bus([node])
+    chip = bus.chips[0]
+    frames = [(0x100 + n, bytes([n]) * 8) for n in range(8)]
+    for frame in frames:
+        node.send(*frame)
+    bus.run(130 * 8 * bus.bit)
+    assert "no ack" in node.results and node.queue
+    chip.send(0x7F0, b"\x5a" * 8, attempts=1000)
+    got = bus.settle([[()]], bits=6000)[0]
+    assert [g[:2] for g in got if not g[5]] == frames
+    assert [g[:2] for g in got if g[5]] == [(0x7F0, b"\x5a" * 8)]
+    assert sorted(set(node.received)) == sorted((i, d, False, False) for i, d in
+                                                frames + [(0x7F0, b"\x5a" * 8)])
 
 
 def test_can_rejects_invalid_requests():

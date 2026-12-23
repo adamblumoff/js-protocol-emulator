@@ -1402,7 +1402,7 @@ CAN_TX_SM, CAN_LINK_SM, CAN_PARSE_SM = 0, 2, 3    # SM0+SM1 pair, SM2, SM3
 CAN_TXD, CAN_RXD, CAN_IDLE, CAN_SENDING, CAN_SOF = 0, 1, 8, 9, 10    # virtual pins, 8 = uo_out[1]
 CAN_FLAG_GO = 0
 CAN_CLOCK_HZ, CAN_TICKS = 40000000, 40            # transmit ticks per bit
-CAN_TX_BASE, CAN_RX_BASE, CAN_RX_LEN = 0, 16, 496    # bank-0 bytes
+CAN_RING, CAN_RX_WINDOW = 512, 480                # bank 0 is the receive ring, less 32 bytes
 CAN_POLY = 0x4599
 CAN_ACKED, CAN_NO_ACK, CAN_LOST, CAN_BUS_ERROR = 0, 128, 3, 4    # results of one attempt
 
@@ -1585,11 +1585,13 @@ class CanController:
         self.idle_pc = self.programs["link"].labels["bit"]
         self._tx = None
         self._buf = bytearray()
+        self._base = self._read = 0    # DMA-B base, and its count up to which we have read
+        self._tx_at = None
         self.drv.dma_abort("A")
         self.drv.dma_abort("B")
         for op, addr, value in can_start_plan(self.programs, bitrate):
             (self.drv.write_reg if op == "w" else self.drv.write_burst)(addr, value)
-        self._arm_rx()
+        self.drv.dma_setup("B", CAN_PARSE_SM, False, 0, CAN_RX_WINDOW)
 
     @property
     def sending(self):
@@ -1602,14 +1604,18 @@ class CanController:
         if self._tx is not None:
             raise RuntimeError("a CAN frame is already being sent")
         frame = can_tx_bytes(ident, data, extended, remote, dlc)
-        padded = frame + b"\0" * (len(frame) & 1)
-        self.drv.sram_write(0, CAN_TX_BASE >> 1, struct.unpack("<%dH" % (len(padded) // 2), padded))
-        self._tx = [len(frame), attempts]    # length, attempts left
+        self._tx = [frame, attempts]    # attempts left
         self.tx_results = {}
         self._attempt()
 
     def _attempt(self):
-        self.drv.dma_setup("A", CAN_TX_SM, True, CAN_TX_BASE, self._tx[0])
+        """Queue the frame just past the end of the receive window. The window stays short
+        of it until the attempt is over."""
+        frame = self._tx[0]
+        self._tx_at = (self._base + self._read + CAN_RX_WINDOW + 1 & -2) % CAN_RING
+        padded = frame + b"\0" * (len(frame) & 1)
+        self.drv.sram_write(0, self._tx_at >> 1, struct.unpack("<%dH" % (len(padded) // 2), padded))
+        self.drv.dma_setup("A", CAN_TX_SM, True, self._tx_at, len(frame))
         self.drv.write_reg(isa.GLOBAL_REGS["IRQ_REG"], 1 << (12 + CAN_FLAG_GO))
 
     def poll_tx(self):
@@ -1620,6 +1626,7 @@ class CanController:
         result = self.drv.get(CAN_TX_SM)
         if result is None:
             return None
+        self._tx_at = None
         self.tx_results[result] = self.tx_results.get(result, 0) + 1
         if result != CAN_LOST:
             self._tx[1] -= 1
@@ -1630,37 +1637,43 @@ class CanController:
         return result == CAN_ACKED
 
     # -------------------------------------------------------------- receive
-    def _arm_rx(self):
-        self.drv.dma_setup("B", CAN_PARSE_SM, False, CAN_RX_BASE, CAN_RX_LEN)
-        self._read = 0
+    # DMA-B never stops in normal use. Its addresses wrap at 512 bytes and it runs until
+    # its count equals LEN, which the driver keeps moving ahead of the bytes it has read.
+    # Only a host that falls a whole window behind stops it. The chip then runs out of
+    # room, stops acknowledging, and the senders repeat their frames.
+    def _room(self):
+        if self._tx_at is None:
+            return CAN_RX_WINDOW
+        return min(CAN_RX_WINDOW, (self._tx_at - self._base - self._read) % CAN_RING)
 
     def _between_frames(self):
         pc = self.drv.read_reg(isa.sm_reg(CAN_LINK_SM, isa.SM_REGS["PC_STATE"])) >> 8
         return pc < self.idle_pc
 
     def _fetch(self):
-        """Move new ring bytes to the buffer. Returns the DMA count."""
-        count = self.drv.dma_status("B")["count"]
-        if count > self._read:
-            first = CAN_RX_BASE + self._read
-            words = self.drv.sram_read(0, first >> 1, ((CAN_RX_BASE + count + 1) >> 1) - (first >> 1))
-            raw = struct.pack("<%dH" % len(words), *words)
-            self._buf += raw[first & 1:(first & 1) + count - self._read]
-            self._read = count
-        return count
+        """Move new ring bytes to the buffer and give their space back."""
+        status = self.drv.dma_status("B")
+        new = (status["count"] - self._read) & 0x3FF
+        if new:
+            first = (self._base + self._read) % CAN_RING
+            words = self.drv.sram_read(0, first >> 1, (first % 2 + new + 1) >> 1)
+            self._buf += struct.pack("<%dH" % len(words), *words)[first % 2:first % 2 + new]
+            self._read = status["count"]
+        room = self._room()
+        if not status["busy"]:
+            if room:        # the window was full
+                self._base, self._read = (self._base + self._read) % CAN_RING, 0
+                self.drv.dma_setup("B", CAN_PARSE_SM, False, self._base, room)
+        elif new:
+            self.drv.write_reg(isa.GLOBAL_REGS["DMA_B_LEN"], (self._read + room) & 0x3FF)
 
     def poll_rx(self, own=False):
         """Next valid frame as (ident, data, extended, remote, dlc), or None. Frames this
         node sent are skipped unless own=True, which appends the own flag to the tuple."""
         quiet = self._between_frames()
-        count = self._fetch()
+        self._fetch()
         # Quiet on both sides of the count: every byte of the last frame is in.
         quiet = self._between_frames() and quiet
-        if count == CAN_RX_LEN or (quiet and count > CAN_RX_LEN // 2):
-            # The engine's FIFO holds eight more bytes while the channel is stopped.
-            self.drv.dma_abort("B")
-            self._fetch()
-            self._arm_rx()
         buf = self._buf
         while buf:
             size = can_record_length(buf)
