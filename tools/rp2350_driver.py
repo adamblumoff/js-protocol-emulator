@@ -1329,6 +1329,73 @@ class Eth10BaseTTrx:
         return la_runs(self.drv.la_read())
 
 
+# ====================================================================== I2C controller
+class I2cController:
+    """Host side of firmware/i2c_transfer.pasm: writes, reads and repeated starts.
+    `program` is the assembled image, SDA is uio[sda] and SCL the next pin."""
+
+    def __init__(self, drv, program, sm=0, sda=0):
+        self.drv, self.program, self.sm, self.sda = drv, program, sm, sda
+
+    def start(self, frequency=400000, clock_hz=40000000):
+        """Load and start the engine. SCL runs at or below `frequency`."""
+        div = -(-clock_hz // (10 * frequency))
+        if not 1 <= div <= 4095:
+            raise ValueError("I2C frequency out of range")
+        g, p, sm = isa.GLOBAL_REGS, self.program, self.sm
+        self.drv.enable(sm, run=False)
+        self.drv.upload(p.words, p.origin, bank=sm)
+        self.drv.configure(sm, p.wrap_bot, p.wrap_top, clkdiv=div, in_base=self.sda,
+                           out_base=self.sda, sideset_pin=self.sda + 1)
+        self.drv.write_reg(g["OD_MASK"], self.drv.read_reg(g["OD_MASK"]) | 3 << self.sda)
+        owner = self.drv.read_reg(g["PIN_OWNER_LO"]) & ~(15 << 2 * self.sda)
+        self.drv.write_reg(g["PIN_OWNER_LO"], owner | (sm | sm << 2) << 2 * self.sda)
+        self.drv.enable(sm, restart=True)
+
+    def _get(self, polls):
+        for _ in range(polls):
+            value = self.drv.get(self.sm)
+            if value is not None:
+                return value
+        raise OSError("I2C bus is stuck")
+
+    def _byte(self, value, ninth, polls):
+        for v in (value, ninth << 7):
+            if not self.drv.put(self.sm, v):
+                raise OSError("I2C engine does not accept data")
+        return self._get(polls), self._get(polls)
+
+    def _go(self, label):
+        self.drv.put(self.sm, self.program.labels[label])
+
+    def transfer(self, address, data=b"", read=0, polls=2000):
+        """Write `data`, then read `read` bytes after a repeated START. Either part may be
+        empty. Returns the bytes read, or None if the target did not acknowledge."""
+        if not 0 <= address < 128:
+            raise ValueError("invalid I2C address")
+        parts = [(address << 1, bytes(data), 0)] if data or not read else []
+        if read:
+            parts.append((address << 1 | 1, b"", read))
+        result = bytearray()
+        for n, (head, out, count) in enumerate(parts):
+            if n:
+                self._go("again")
+            nack = self._byte(head, 1, polls)[1]
+            for value in out:
+                if nack:
+                    break
+                self._go("byte")
+                nack = self._byte(value, 1, polls)[1]
+            if nack:
+                self._go("stop")
+                return None
+            for left in range(count, 0, -1):
+                self._go("byte")
+                result.append(self._byte(0xFF, int(left == 1), polls)[0])
+        self._go("stop")
+        return bytes(result)
+
+
 # ====================================================================== CAN 2.0 node
 # Host side of firmware/can.pasm at 40 MHz. uio0 = TXD, uio1 = RXD of a transceiver.
 CAN_TX_SM, CAN_LINK_SM, CAN_PARSE_SM = 0, 2, 3    # SM0+SM1 pair, SM2, SM3

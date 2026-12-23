@@ -37,6 +37,7 @@ The programs in `firmware/` use the same instruction set. Counts are in 16-bit w
 | `uart_tx`, `uart_rx` | 6, 8 | UART, 8N1 |
 | `spi_master` | 14 | Modes 0–3, external chip select |
 | `i2c_master` | 21 | Open-drain writes, ACK sampling and clock stretching |
+| `i2c_transfer` | 29 | I²C writes, reads and repeated starts at up to 400 kHz |
 | `ps2_rx` | 21 | Keyboard input with parity check |
 | `bridge_sniffer` | 18 | UART forwarding and edge timestamps |
 | `usb_ls_tx` | 23 | Low-speed USB packet transmission |

@@ -42,6 +42,7 @@ from tools.rp2350_driver import ethernet_words  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "test"))
 from can_node import CanNode  # noqa: E402
+from i2c_target import I2CRegisterTarget  # noqa: E402
 
 GATES = os.environ.get("GATES") == "yes"
 CLK_NS = 20
@@ -2022,4 +2023,48 @@ async def test_can_arbitration_ack_and_retry(dut):
                       (0x1555AAAA, b"\xc3\x00", True, False, 2, True)]
     wires.cancel()
     await chip.finish("can")
+
+
+class PinDriver(usbdrv.ProtoCoreDriver):
+    """The unmodified synchronous host driver on the pin-level SPI port. Its methods run
+    in a cocotb bridge thread."""
+
+    def __init__(self, chip):
+        self.read_reg = cocotb.task.resume(chip.read)
+        self.write_reg = cocotb.task.resume(chip.write)
+        self.write_burst = cocotb.task.resume(chip.burst)
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_i2c_register_write_and_read(dut):
+    """The Pico driver writes and reads back registers of an independent target at
+    400 kHz, with clock stretching and a repeated START."""
+    chip = await start(dut)
+    chip.half = 2
+    chip.set_uio(3, 3)
+    target = I2CRegisterTarget(0x52, 400000, stretch=150)
+
+    async def bus():
+        while True:
+            await chip.tick()
+            assert chip.pads[1] & 3 == 0, "open-drain pad driven high"
+            sda = target.sda & ~chip.pads[2] & 1
+            scl = target.scl & ~(chip.pads[2] >> 1) & 1
+            chip.set_uio(3, sda | scl << 1)
+            target.step(sda, scl)
+    wires = cocotb.start_soon(bus())
+
+    def host():
+        i2c = usbdrv.I2cController(PinDriver(chip), firmware("i2c_transfer"))
+        i2c.start(400000)
+        return [i2c.transfer(0x52, b"\x10\xa5\x3c"), i2c.transfer(0x31, b"\x00"),
+                i2c.transfer(0x52, b"\x10", read=2)]
+
+    assert await cocotb.task.bridge(host)() == [b"", None, b"\xa5\x3c"]
+    await chip.tick(1200)
+    assert target.errors == []
+    assert target.events[-6:] == ["START", ("address", 0xa4), "START", ("address", 0xa5),
+                                  "NACK", "STOP"]
+    wires.cancel()
+    await chip.finish("i2c transfer")
 
