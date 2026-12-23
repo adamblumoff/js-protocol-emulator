@@ -788,6 +788,35 @@ def _s2_i2c(res, bench):
         bench.release_peers()
 
 
+def _s2_i2c_read(res, bench):
+    """Register writes and reads against the RP2350's own I2C peripheral as the target."""
+    bench.need_hw()
+    d = bench.drv
+    Pin = machine.Pin
+    sda, scl = PEER_PINS[0], PEER_PINS[1]           # I2C0 on both wirings
+    for hz in (100000, 400000):
+        bench.reset()
+        mem = bytearray(range(100, 116))
+        target = machine.I2CTarget(0, I2C_ADDR, mem=mem, sda=Pin(sda), scl=Pin(scl))
+        try:
+            for p in (sda, scl):                    # internal pull-ups only
+                Pin(p, Pin.ALT, pull=Pin.PULL_UP, alt=Pin.ALT_I2C)
+            i2c = pcd.I2cController(d, fw.program("i2c_transfer"))
+            i2c.start(hz)
+            wrote = i2c.transfer(I2C_ADDR, b"\x03\xa5\x5a\x00\xff")
+            got = i2c.transfer(I2C_ADDR, b"\x02", read=6)
+            missing = i2c.transfer(I2C_ADDR ^ 0x63, b"\x00")
+            again = i2c.transfer(I2C_ADDR, b"\x0f", read=1)
+        finally:
+            target.deinit()
+            d.write_reg(G["CTRL"], 0)
+            bench.release_peers()
+        want = b"\x66\xa5\x5a\x00\xff\x6b"
+        res.check("i2c_read.%dk" % (hz // 1000), wrote == b"" and got == want and
+                  bytes(mem[2:8]) == want and missing is None and again == b"\x73",
+                  "wrote 4, read back %s, absent address %s" % (hexs(got or b""), missing))
+
+
 def _s2_ps2(res, bench):
     bench.need_hw()
     d = bench.drv
@@ -893,6 +922,7 @@ def stage2_digital_peers(bench=None):
     res.run("uart", _s2_uart, bench)
     res.run("spi", _s2_spi, bench)
     res.run("i2c", _s2_i2c, bench)
+    res.run("i2c_read", _s2_i2c_read, bench)
     res.run("ps2", _s2_ps2, bench)
     res.run("bridge", _s2_bridge, bench)
     res.summary()

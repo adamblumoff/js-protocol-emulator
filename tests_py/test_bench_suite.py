@@ -1513,7 +1513,8 @@ esac
     assert steps('MRX_DDR=1', 'SEED=11') == ['pnr', 'timing', 'pack']
     assert '--seed 11 ' in (target / 'pnr.args').read_text()
     assert steps() == all_steps
-    assert '--placer-heap-beta' not in (target / 'pnr.args').read_text()
+    args = (target / 'pnr.args').read_text()
+    assert '--seed 7 ' in args and '--sdf' not in args
     assert steps('-W', '../../src/isa_defs.vh') == all_steps
 
 

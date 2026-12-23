@@ -88,6 +88,12 @@ after replacing tools in place.
 nextpnr version (both 38.45 MHz on the same netlist), so the Makefile keeps Apicula's
 `NES` device name.
 
+### Current RTL
+
+The frozen RTL no longer met timing with that recipe (39.61 MHz). Seed 7 with
+`--placer-heap-alpha 0.55 --placer-heap-beta 0.82 --tmg-ripup` reached **41.05 MHz**
+with OSS CAD Suite 2026-12-02. This image ran the CAN bench, and these are the defaults now. Seed 3 reached 40.30 MHz and seed 5 failed at 38.73 MHz.
+
 ### Experimental dual-edge Ethernet receiver
 
 The four-engine build reached **47.74 MHz** on the Tang Primer 25K.

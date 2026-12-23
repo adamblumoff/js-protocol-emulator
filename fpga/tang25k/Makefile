@@ -25,17 +25,17 @@ FREQ    := 40
 
 # Keep the two receiver placement recipes separate. See README.md for timing.
 ABC9_W        ?= 800
+PLACE_FLAGS   := --placer-heap-alpha 0.55 --placer-heap-beta 0.82 --tmg-ripup
 TIMING_WEIGHT ?= 28
 CRITEXP       ?= 3
 MRX_DDR       ?= 0
 ifeq ($(MRX_DDR),1)
 MRX_DEFINE := -DPC_MRX_DDR -DPC_FPGA_IMEM
 SEED          ?= 5
-MRX_PNR_FLAGS = --placer-heap-alpha 0.55 --placer-heap-beta 0.82 --tmg-ripup \
-                --report $(BUILD)/report.json --detailed-timing-report --sdf $(BUILD)/route.sdf
+MRX_PNR_FLAGS = --report $(BUILD)/report.json --detailed-timing-report --sdf $(BUILD)/route.sdf
 MRX_CHECK := check_ddr.py
 else ifeq ($(MRX_DDR),0)
-SEED          ?= 11
+SEED          ?= 7
 else
 $(error MRX_DDR must be 0 or 1)
 endif
@@ -62,7 +62,7 @@ pnr: $(PNR)
 # Make does not track command-line changes. Update each stamp only when the
 # corresponding recipe inputs change, including when switching back to defaults.
 $(BUILD)/synth.cfg: settings = $(strip $(YOSYS) $(MRX_DEFINE) $(TOP) $(ABC9_W))
-$(BUILD)/pnr.cfg: settings = $(strip $(NEXTPNR) $(DEVICE) $(FREQ) $(SEED) $(TIMING_WEIGHT) $(CRITEXP) $(MRX_PNR_FLAGS))
+$(BUILD)/pnr.cfg: settings = $(strip $(NEXTPNR) $(DEVICE) $(FREQ) $(SEED) $(TIMING_WEIGHT) $(CRITEXP) $(PLACE_FLAGS) $(MRX_PNR_FLAGS))
 $(BUILD)/pack.cfg: settings = $(GOWIN_PACK) $(FAMILY)
 $(BUILD)/synth.cfg $(BUILD)/pnr.cfg $(BUILD)/pack.cfg: FORCE
 	@mkdir -p $(BUILD)
@@ -83,7 +83,7 @@ $(PNR): $(SYNTH) tang25k.cst $(BUILD)/pnr.cfg $(MRX_CHECK)
 	$(NEXTPNR) -l $(BUILD)/nextpnr.log --top $(TOP) --json $< --write $@ \
 	  --device $(DEVICE) --vopt cst=tang25k.cst --vopt sspi_as_gpio \
 	  --freq $(FREQ) --seed $(SEED) --placer-heap-timingweight $(TIMING_WEIGHT) \
-	  --placer-heap-critexp $(CRITEXP) $(MRX_PNR_FLAGS)
+	  --placer-heap-critexp $(CRITEXP) $(PLACE_FLAGS) $(MRX_PNR_FLAGS)
 ifeq ($(MRX_DDR),1)
 	$(PYTHON) $(MRX_CHECK) $(BUILD)/route.sdf
 endif

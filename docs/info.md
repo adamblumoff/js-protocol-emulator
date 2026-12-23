@@ -86,5 +86,5 @@ For a single program, run `python tools/asm.py firmware/uart_tx.pasm` to inspect
 - **Host** — The Tiny Tapeout demo board supplies the clock, reset and host SPI through its RP2350.
 - **I²C and PS/2** — Use pull-ups on the selected pins, for example 4.7 kΩ to 3.3 V.
 - **Low-speed USB** — The example uses D− on `uio0` and D+ on `uio1`, each through 27 Ω, with a 1.5 kΩ pull-up from D− to 3.3 V. Physical PC enumeration remains unverified.
-- **CAN** — Connect a 3.3 V transceiver with TXD on `uio0` and RXD on `uio1`. This program has run in simulation only. See `docs/can.md` for its limits.
+- **CAN** — Connect a 3.3 V transceiver with TXD on `uio0` and RXD on `uio1`. The FPGA bench tested it at logic level against can2040, not through a transceiver. See `docs/can.md`.
 - **10BASE-T** — The pins carry logic-level Manchester signals. Twisted pair requires a line driver enabled while `uio0` drives, a receiver that holds `uio1` low at idle and suitable magnetics. A MagJack alone lacks the driver and receiver. Modules exposing only SPI, MII or RMII cannot connect directly. Cable operation remains unverified.

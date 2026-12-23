@@ -22,10 +22,10 @@ The design has been frozen since 13 December 2026. These programs came later and
 
 | Program | What it adds | Tested |
 |---|---|---|
-| [CAN 2.0 node](docs/can.md) | Sends and receives 11 and 29-bit frames at up to 1 Mb/s. Arbitration, CRC-15, bit stuffing and the ACK all run on the chip. | Simulator, RTL and routed netlist |
-| [I²C with reads](firmware/i2c_transfer.pasm) | Register reads with a repeated start at 100 and 400 kHz, clock stretching and NACK handling. | Simulator, RTL and routed netlist |
+| [CAN 2.0 node](docs/can.md) | Sends and receives 11 and 29-bit frames at up to 1 Mb/s. Arbitration, CRC-15, bit stuffing and the ACK all run on the chip. | Simulator, RTL, routed netlist, and [FPGA against can2040](docs/can.md#on-the-bench) |
+| [I²C with reads](firmware/i2c_transfer.pasm) | Register reads with a repeated start at 100 and 400 kHz, clock stretching and NACK handling. | Simulator, RTL, routed netlist, and FPGA against the RP2350's I²C peripheral |
 
-CAN is the harder test of the architecture. A receiver must check a checksum and answer within one bit time, and a sender must notice a lost bit before the next one starts. The chip contains no CAN controller. The program combines the stuffing unit, a programmable CRC, clock recovery and four engines that signal each other. Neither program has run on a board yet.
+CAN is the harder test of the architecture. A receiver must check a checksum and answer within one bit time, and a sender must notice a lost bit before the next one starts. The chip contains no CAN controller. The program combines the stuffing unit, a programmable CRC, clock recovery and four engines that signal each other. On the FPGA bench it exchanged frames with an independent CAN implementation at four rates up to 1 Mb/s and won and lost arbitration without an error. A CAN transceiver and a commercial controller remain untested.
 
 ## Write a pulse protocol in five minutes
 

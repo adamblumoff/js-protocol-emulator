@@ -20,3 +20,6 @@ __pycache__/
 
 # Tang Primer 25K build products (make -C fpga/tang25k build)
 fpga/tang25k/build/
+tools/can_bench/build-*/
+tools/can_bench/can2040.c
+tools/can_bench/*.mpy
