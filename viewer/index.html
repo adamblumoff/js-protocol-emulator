@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProtoCore die</title>
+<meta name="description" content="The ProtoCore chip layout, from the whole die down to single transistors.">
+<meta name="theme-color" content="#e6e9e6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161c1f" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23d95f3d' d='M1 3h7v5H1z'/%3E%3Cpath fill='%233f82c4' d='M8 3h7v4H8z'/%3E%3Cpath fill='%238460b5' d='M8 7h7v6H8z'/%3E%3Cpath fill='%23dda032' d='M1 8h7v5H1z'/%3E%3C/svg%3E">
+<link rel="preload" href="instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="data/territory.png" as="fetch" crossorigin>
+<link rel="stylesheet" href="viewer.css">
+<script type="module" src="viewer.js"></script>
+</head>
+<body>
+<header>
+  <h1>ProtoCore</h1>
+  <p>Programmable protocol chip, 1.72&nbsp;×&nbsp;0.71&nbsp;mm, IHP&nbsp;130&nbsp;nm, 40&nbsp;MHz</p>
+  <nav>
+    <a href="https://github.com/adamblumoff/js-protocol-emulator">Source</a>
+    <a href="https://github.com/adamblumoff/js-protocol-emulator/blob/main/docs/info.md">Datasheet</a>
+    <a href="tinytapeout.oas" download="protocore.oas">Layout file</a>
+    <a id="model" href="https://gds-viewer.tinytapeout.com/?pdk=ihp-sg13cmos5l">3D model</a>
+  </nav>
+</header>
+<main>
+  <canvas id="die" tabindex="0" role="application" aria-label="Chip layout. Drag to move, scroll to zoom, or use the arrow, plus, minus and zero keys."></canvas>
+  <div id="readout" hidden></div>
+</main>
+<div id="tools">
+  <div id="views" class="controls" role="group" aria-label="Layers shown">
+    <button data-view="wiring" aria-pressed="true">Wiring</button>
+    <button data-view="cells" aria-pressed="false">Cells</button>
+    <button data-view="transistors" aria-pressed="false">Transistors</button>
+  </div>
+  <div id="scale" aria-hidden="true"><span></span></div>
+  <div id="zoom" class="controls" role="group" aria-label="Zoom">
+    <button data-zoom="out" aria-label="Zoom out">−</button>
+    <button data-zoom="fit">Whole chip</button>
+    <button data-zoom="in" aria-label="Zoom in">+</button>
+  </div>
+</div>
+<section id="protocols" aria-labelledby="protocols-title">
+  <h2 id="protocols-title">Load a protocol</h2>
+  <div class="row"></div>
+</section>
+<section id="blocks" aria-labelledby="blocks-title">
+  <h2 id="blocks-title" class="unseen">Blocks</h2>
+  <div class="row"></div>
+</section>
+</body>
+</html>

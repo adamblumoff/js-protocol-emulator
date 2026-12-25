@@ -14,7 +14,7 @@ After the transfer, the bench checks the eight output bytes, the target’s eigh
 
 ProtoCore targets 40 MHz in 8 × 4 Tiny Tapeout tiles on IHP 130 nm CMOS5L for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). The frozen design passed local timing, precheck and directed gate simulation. The [verification record](docs/tapeout.md) details the remaining electrical warnings and release checks.
 
-[Add a protocol](#new-protocols-on-a-frozen-chip) · [Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Read the datasheet](docs/info.md) · [Look up an instruction](docs/ISA.md) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md)
+[Explore the die](https://adamblumoff.github.io/js-protocol-emulator/) · [Add a protocol](#new-protocols-on-a-frozen-chip) · [Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Read the datasheet](docs/info.md) · [Look up an instruction](docs/ISA.md) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md)
 
 ## New protocols on a frozen chip
 

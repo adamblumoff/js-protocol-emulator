@@ -1,0 +1,71 @@
+name: pages
+
+# Publishes viewer/. The gds workflow deploys its own page to the same address, so this one
+# runs again after it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'viewer/**'
+      - '.github/workflows/pages.yaml'
+  workflow_run:
+    workflows: [gds]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-viewer
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Reuse the rendered tiles
+        id: tiles
+        uses: actions/cache@v6
+        with:
+          path: site
+          key: tiles-${{ hashFiles('viewer/data/protocore.oas', 'viewer/build/tiles.py', 'viewer/build/requirements.txt') }}
+
+      - uses: actions/setup-python@v7
+        if: steps.tiles.outputs.cache-hit != 'true'
+        with:
+          python-version: '3.13'
+
+      - name: Render the tiles
+        if: steps.tiles.outputs.cache-hit != 'true'
+        run: |
+          pip install -r viewer/build/requirements.txt
+          python viewer/build/tiles.py site
+
+      - name: Assemble the page
+        run: |
+          mkdir public
+          cp -r site/. viewer/index.html viewer/viewer.css viewer/viewer.js viewer/instrument-sans.woff2 public/
+          mkdir public/data
+          cp viewer/data/blocks.json viewer/data/cells.bin.gz viewer/data/territory.png public/data/
+          cp viewer/data/protocore.oas public/tinytapeout.oas
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
+          name: viewer-${{ github.run_attempt }}
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: viewer-${{ github.run_attempt }}
