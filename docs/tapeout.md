@@ -1,6 +1,6 @@
 # ProtoCore v2 tapeout record
 
-**Local signoff passed with electrical warnings.** The [frozen design at a0e3b29](https://github.com/adamblumoff/js-protocol-emulator/commit/a0e3b295f40d912664cd15ce931703398e568418) met the 25 ns clock constraint at all three extracted corners. All 10 local Tiny Tapeout prechecks and all 11 directed gate tests passed. Fanout and transition warnings remain open. The [release checklist](#release-checklist) tracks the official workflow and submission separately.
+**The official Tiny Tapeout build passed with electrical warnings.** [Run 51812483079](https://github.com/adamblumoff/js-protocol-emulator/actions/runs/51812483079) laid out the [design frozen at a0e3b29](https://github.com/adamblumoff/js-protocol-emulator/commit/a0e3b295f40d912664cd15ce931703398e568418) and met the 25 ns clock constraint at all three extracted corners. All 10 prechecks and all 14 gate tests passed. Fanout, transition and capacitance warnings remain open. The [release checklist](#release-checklist) tracks the submission separately.
 
 ## What will be fabricated
 
@@ -19,7 +19,7 @@ We checked the design at four levels. Each answers a different question.
 3. **Can we reproduce a board failure?** A Pico 2 and Tang Primer 25K exposed ambiguous Manchester transitions. The [replay test](../tests_py/test_bench_suite.py) feeds [five captured inputs](../tests_py/data/ethernet_140mhz.txt) through the simulator and FPGA RTL. The default sampler rejects all five. With `prefer_early=True` it recovers the expected bytes and valid checksums on all five. Other clock patterns can favor the default, so the option stays off. The [capture notes](captures/README.md) distinguish these experiments from the archived DL16 traces.
 4. **Did implementation preserve behavior and meet timing?** We repeated the directed tests on the routed netlist using PDK cell models and a functional SRAM model. This zero-delay simulation checks logic and integration. Static timing analysis uses extracted wire delays and cell libraries to check setup and hold.
 
-The local run passed 140 Python and toolchain tests, 16 formal tasks and the same 11 directed tests at RTL and gate level, with no skips in either directed run. Generated ISA and firmware files matched their sources. The [reproduction commands](../README.md#verification) exclude soak tests and the randomized SRAM comparison.
+At the freeze, the local run passed 140 Python and toolchain tests, 16 formal tasks and the same 11 directed tests at RTL and gate level, with no skips in either directed run. CAN and I²C register tests have been added since. On the official build’s netlist, all 13 directed tests and the randomized lockstep test passed. Generated ISA and firmware files matched their sources. The [reproduction commands](../README.md#verification) exclude soak tests and the randomized SRAM comparison.
 
 **Limits of the evidence.** The board runs used FPGA hardware. USB enumeration was simulated and the bench used a Pico host. Enumeration on a physical PC, Ethernet over twisted pair, analog margins and sustained lossless reception remain unverified.
 
@@ -31,19 +31,19 @@ Planning underestimated the capacitance of long wires. We used the first layout�
 
 ## Revised layout results
 
-The local build used the Tiny Tapeout `ttihp27a` flow and LibreLane 3.1.0rc1. The table gives the worst slack after routing and parasitic extraction. Positive values indicate remaining time under the model.
+These results come from [run 51812483079](https://github.com/adamblumoff/js-protocol-emulator/actions/runs/51812483079), built with the Tiny Tapeout `ttihp27a` flow and LibreLane 3.1.0. Earlier builds used 3.1.0rc1, which places the same inputs differently. The table gives the worst slack after routing and parasitic extraction. Positive values indicate remaining time under the model.
 
 | Corner | Voltage | Temperature | Setup slack | Hold slack |
 |---|---:|---:|---:|---:|
-| Fast | 1.32 V | −40 °C | +15.691 ns | +0.061 ns |
-| Typical | 1.20 V | 25 °C | +13.465 ns | +0.224 ns |
-| Slow | 1.08 V | 125 °C | +7.935 ns | +0.532 ns |
+| Fast | 1.32 V | −40 °C | +16.203 ns | +0.065 ns |
+| Typical | 1.20 V | 25 °C | +14.214 ns | +0.231 ns |
+| Slow | 1.08 V | 125 °C | +8.775 ns | +0.530 ns |
 
-**Electrical warnings.** No capacitance violations remained. Ten nets exceeded the library fanout limit of eight, with 9–13 loads including antenna diodes. Ten slow-corner transition warnings affected three nets. The worst transition was 2.877 ns against a 2.507 ns library limit. Paths through all three drivers had positive modeled slack, but the transitions exceed the characterized range. The flow treats these warnings as nonfatal. No waiver was applied.
+**Electrical warnings.** One SM1 transmit FIFO register drives 0.311 pF against a 0.300 pF library limit, at every corner. Six nets exceed the library fanout limit of eight, with 9–12 loads. One net exceeds the transition limit at the slow corner, at 2.667 ns against 2.507 ns. Every constrained path still has positive modeled slack, but these loads and transitions exceed the characterized range. The flow treats these warnings as nonfatal. No waiver was applied.
 
-**Routing and power.** Global routing finished with zero overflow. Detailed routing reported zero DRC errors and zero antenna violations. Magic found no illegal overlaps and LVS matched. The [Metal4 stripe extension](../librelane_plugin_sram_pdn.py) connected both SRAMs to the grid. Final IR analysis confirmed that each macro’s `VDD!` and `VDDARRAY!` connect to VPWR and `VSS!` to VGND. Worst modeled drops were 0.191 mV on VPWR and 0.224 mV on VGND.
+**Routing and power.** Global routing finished with zero overflow. Detailed routing reported zero DRC errors and zero antenna violations. Magic found no illegal overlaps and LVS matched. The [Metal4 stripe extension](../librelane_plugin_sram_pdn.py) connected both SRAMs to the grid. The flow also reports 14,012 power-grid violations, counted before that extension runs. After it, the final check found every VPWR and VGND shape connected. Final IR analysis confirmed that each macro’s `VDD!` and `VDDARRAY!` connect to VPWR and `VSS!` to VGND. Worst modeled drops were 0.182 mV on VPWR and 0.198 mV on VGND.
 
-**Artifact checks.** The 10 local prechecks included KLayout SG13CMOS5L DRC, pin placement, boundary, layer and Verilog syntax checks. The GDS, LEF and netlist used for verification matched the final routed artifacts byte for byte. From the repository root, `sha256sum --check docs/asic-inputs.sha256` verifies the [19 build inputs](asic-inputs.sha256). Only `src/config.json` changed among those inputs between layouts.
+**Artifact checks.** The 10 prechecks included KLayout SG13CMOS5L DRC, pin placement, boundary, layer and Verilog syntax checks. The GDS, LEF and netlist used for verification matched the final routed artifacts byte for byte. From the repository root, `sha256sum --check docs/asic-inputs.sha256` verifies the [19 build inputs](asic-inputs.sha256). Only `src/config.json` changed among those inputs between layouts.
 
 ## AI assistance
 
