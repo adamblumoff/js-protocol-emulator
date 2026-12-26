@@ -3,7 +3,7 @@
     python viewer/build/cells.py NETLIST.v FINAL.def
 
 Run once per layout, on the routed netlist and DEF from the layout build. It writes
-viewer/data/cells.bin.gz, territory.png and blocks.json.
+viewer/data/cells.bin.gz, territory.bin.gz and blocks.json.
 
 Synthesis flattens the design, but registers keep their hierarchical names. Each register
 and each net with a hierarchical name pins its driver to a block. The remaining gates take
@@ -18,7 +18,6 @@ from pathlib import Path
 
 import numpy as np
 import scipy.sparse as sp
-from PIL import Image
 from scipy.ndimage import distance_transform_edt, uniform_filter
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -170,10 +169,11 @@ def main():
                       ((x, "<u2"), (y, "u1"), (w, "u1"), (owner, "u1"), (kind, "u1")))
     (DATA / "cells.bin.gz").write_bytes(gzip.compress(packed, 9, mtime=0))
     area = territory(x, y, w, owner, srams, die)
-    Image.fromarray(area).save(DATA / "territory.png", optimize=True)
+    (DATA / "territory.bin.gz").write_bytes(gzip.compress(area.tobytes(), 9, mtime=0))
     count = Counter(owner.tolist())
     (DATA / "blocks.json").write_text(json.dumps({
         "die": [v / 1000 for v in die], "site": SITE / 1000, "row": ROW / 1000, "count": len(names),
+        "area": [area.shape[1], area.shape[0]],
         "blocks": BLOCKS, "cells": [count.get(i, 0) for i in range(len(BLOCKS))],
         "kinds": [k for k, _ in KINDS], "labels": anchors(area),
         "srams": {n: [v / 1000 for v in box] for n, box in srams.items()}}) + "\n")

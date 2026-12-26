@@ -458,6 +458,10 @@ $("#zoom").addEventListener("click", e => {
 
 const need = (url, how) => fetch(url).then(r => r.ok ? r[how]() : Promise.reject(new Error(`${url}: ${r.status}`)));
 
+// Data stays out of images: browsers that resist fingerprinting alter pixels read from a canvas.
+const unzipped = async url =>
+  new Response((await need(url, "blob")).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+
 async function loadBase(name) {
   if (base[name]) return;
   base[name] = await createImageBitmap(await need(`tiles/${name}.webp`, "blob"));
@@ -465,8 +469,7 @@ async function loadBase(name) {
 }
 
 async function loadCells() {
-  const packed = (await fetch("data/cells.bin.gz")).body.pipeThrough(new DecompressionStream("gzip"));
-  const raw = await new Response(packed).arrayBuffer(), n = info.count;
+  const raw = await unzipped("data/cells.bin.gz"), n = info.count;
   const part = i => new Uint8Array(raw, n * (2 + i), n);
   const loaded = { x: new Uint16Array(raw, 0, n), y: part(0), w: part(1), block: part(2), kind: part(3) };
   const rows = new Uint32Array(Math.ceil(DH / info.row) + 2);
@@ -504,18 +507,10 @@ const readPaper = () => { paper = getComputedStyle(document.documentElement).get
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", readPaper);
 readPaper();
 
-async function readArea() {
-  const image = await createImageBitmap(await need("data/territory.png", "blob"), { colorSpaceConversion: "none" });
-  const scratch = new OffscreenCanvas(image.width, image.height).getContext("2d", { willReadFrequently: true });
-  scratch.drawImage(image, 0, 0);
-  const rgba = scratch.getImageData(0, 0, image.width, image.height).data;
-  const map = new Uint8Array(image.width * image.height);
-  for (let i = 0; i < map.length; i++) map[i] = rgba[4 * i];
-  return { data: map, width: image.width, height: image.height };
-}
-
 readHash();
-[info, tileInfo, area] = await Promise.all([need("data/blocks.json", "json"), need("tiles.json", "json"), readArea()]);
+let map;
+[info, tileInfo, map] = await Promise.all([need("data/blocks.json", "json"), need("tiles.json", "json"), unzipped("data/territory.bin.gz")]);
+area = { data: new Uint8Array(map), width: info.area[0], height: info.area[1] };
 [DW, DH] = info.die;
 names = info.blocks;
 for (const s of ["sram0", "sram1"]) { const [a, b, c, d] = info.srams[s]; info.labels[s] = [(a + c) / 2, DH - (b + d) / 2, (d - b) / 2]; }
