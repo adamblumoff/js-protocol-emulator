@@ -8,8 +8,8 @@ The page draws image tiles on a 2D canvas, so it needs no GPU and never parses t
 |---|---|
 | `viewer.js` | Draws the tiles and blocks, and lists the blocks each protocol uses |
 | `build/tiles.py` | Renders `data/protocore.oas` into tiles. The [pages workflow](../.github/workflows/pages.yaml) runs it |
-| `build/cells.py` | Assigns each of the 52,796 logic cells to a block. Run it by hand after a new layout |
-| `data/protocore.oas` | The layout from [run 51250406828](https://github.com/adamblumoff/js-protocol-emulator/actions/runs/51250406828) |
+| `build/cells.py` | Assigns each of the 52,821 logic cells to a block. Run it by hand after a new layout |
+| `data/protocore.oas` | The layout from [run 51812483079](https://github.com/adamblumoff/js-protocol-emulator/actions/runs/51812483079) |
 
 Synthesis flattens the design, so block membership is partly inferred. The 6,190 cells that drive a named signal or belong to the clock tree are certain. Each other cell takes the block it is wired to most strongly.
 
