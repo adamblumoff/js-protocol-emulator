@@ -2,8 +2,9 @@
 
     python viewer/build/tiles.py OUT_DIR [--jobs N]
 
-Writes OUT_DIR/tiles/<view>/<level>/<column>_<row>.webp, one overview image per view and
-tiles.json. Level 0 is the smallest. Each level doubles the resolution of the one before.
+Writes OUT_DIR/tiles/<view>/<level>/<column>_<row>.webp, an overview and a small preview per
+view, and tiles.json. Each level doubles the resolution of the one before. The overview is
+level 0.
 """
 import argparse
 import io
@@ -25,6 +26,7 @@ LEVELS = 5          # 0.75 to 12 pixels per micron
 BLOCK = TILE * 4    # rendered at once, plus a margin so shadows cross block edges
 MARGIN = 16
 QUALITY = 62
+PREVIEW = 512       # width of the image that goes inside the page
 
 # name: GDS layer, color, opacity, shadow cast on what lies below, edge highlight
 SILICON = [("nwell", 31, "#22363f", 1, 0, 0),
@@ -133,11 +135,13 @@ def render_block(job):
 
 def pyramid(job):
     name, pixels = job
-    for level in range(LEVELS - 2, -1, -1):
+    for level in range(LEVELS - 2, 0, -1):
         save_tiles(pixels, name, level, 0, 0)
-        if level:
-            pixels = halve(pixels)
-    Image.fromarray(pixels).save(out / "tiles" / f"{name}.webp", quality=70, method=6)
+        pixels = halve(pixels)
+    whole = Image.fromarray(pixels)
+    whole.save(out / "tiles" / f"{name}.webp", quality=70, method=6)
+    whole.resize((PREVIEW, round(PREVIEW * whole.height / whole.width)), Image.LANCZOS).save(
+        out / "tiles" / f"{name}-small.webp", quality=50, method=6)
 
 
 def main():

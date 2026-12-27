@@ -79,8 +79,10 @@ All logic runs on `clk` (positive edge) with synchronous active-low reset (`if (
 - For `uio[i]`, with `raw_val = sm_out[owner][i] ^ invert[i]`, `raw_oe = sm_oe[owner][i]`:
   - Open-drain (`od_mask[i] = 1`): `uio_out = 0`, `uio_oe = run_eff[owner] & ~raw_val`.
   - Push-pull: `uio_out = raw_val`, `uio_oe = run_eff[owner] & raw_oe` **(v2: gated by run)**.
-- Stopping an engine (`CTRL`), pairing it away (`SYS_CFG`), or restarting it (clears `sm_oe`)
-  releases its pads to Hi-Z on the next clock, so a stopped engine can never hold a USB or I²C bus.
+- Stopping an engine (`CTRL`) or pairing it away (`SYS_CFG`) releases its pads to Hi-Z on the next
+  clock, so a stopped engine can never hold a USB or I²C bus. Restarting it clears `sm_oe`, which
+  releases its push-pull pads. An open-drain pad ignores `sm_oe`, so a running engine that was
+  pulling it low keeps doing so until its program raises the pin.
   `uo_out[7:1]` have no enable and keep the owner's `sm_out`.
 - All pad outputs are registered; reset clears `uio_out`, `uio_oe`, `uo_out[7:1]`.
 

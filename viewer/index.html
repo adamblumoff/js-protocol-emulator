@@ -8,10 +8,9 @@
 <meta name="theme-color" content="#e6e9e6" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#161c1f" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23d95f3d' d='M1 3h7v5H1z'/%3E%3Cpath fill='%233f82c4' d='M8 3h7v4H8z'/%3E%3Cpath fill='%238460b5' d='M8 7h7v6H8z'/%3E%3Cpath fill='%23dda032' d='M1 8h7v5H1z'/%3E%3C/svg%3E">
-<link rel="preload" href="instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="data/territory.bin.gz" as="fetch" crossorigin>
-<link rel="stylesheet" href="viewer.css">
-<script type="module" src="viewer.js"></script>
+<link rel="preload" href="@font@" as="font" type="font/woff2" crossorigin>
+<style>
+@css@</style>
 </head>
 <body>
 <header>
@@ -26,6 +25,7 @@
 </header>
 <main>
   <canvas id="die" tabindex="0" role="application" aria-label="Chip layout. Drag to move, scroll to zoom, or use the arrow, plus, minus and zero keys."></canvas>
+  <img id="first" src="@wiring@" alt="">
   <div id="readout" hidden></div>
 </main>
 <div id="tools">
@@ -43,11 +43,39 @@
 </div>
 <section id="protocols" aria-labelledby="protocols-title">
   <h2 id="protocols-title">Load a protocol</h2>
-  <div class="row"></div>
+  <div class="row">
+    <button data-protocol="uart" aria-pressed="false"><b>UART</b><span>1 Mb/s</span></button>
+    <button data-protocol="spi" aria-pressed="false"><b>SPI</b><span>5 MHz</span></button>
+    <button data-protocol="i2c" aria-pressed="false"><b>I²C</b><span>400 kHz</span></button>
+    <button data-protocol="ps2" aria-pressed="false"><b>PS/2</b><span>Keyboard input</span></button>
+    <button data-protocol="bridge" aria-pressed="false"><b>UART to SPI</b><span>1 Mb/s to 2.5 MHz</span></button>
+    <button data-protocol="usb" aria-pressed="false"><b>USB device</b><span>1.5 Mb/s</span></button>
+    <button data-protocol="ethernet" aria-pressed="false"><b>10BASE-T</b><span>10 Mb/s</span></button>
+    <button data-protocol="can" aria-pressed="false"><b>CAN 2.0</b><span>1 Mb/s</span></button>
+  </div>
 </section>
 <section id="blocks" aria-labelledby="blocks-title">
   <h2 id="blocks-title" class="unseen">Blocks</h2>
-  <div class="row"></div>
+  <div class="row">
+    <button data-block="sm0" aria-pressed="false" style="--a:#dc5f3c;--b:#f0a184"><i></i><b>SM0 engine</b><span></span></button>
+    <button data-block="sm1" aria-pressed="false" style="--a:#dba02c;--b:#efcf82"><i></i><b>SM1 engine</b><span></span></button>
+    <button data-block="sm2" aria-pressed="false" style="--a:#3b7dc0;--b:#8fbbe4"><i></i><b>SM2 engine</b><span></span></button>
+    <button data-block="sm3" aria-pressed="false" style="--a:#7d59b0;--b:#b7a0da"><i></i><b>SM3 engine</b><span></span></button>
+    <button data-block="sram0" aria-pressed="false" style="--a:#4f7f8c"><i></i><b>Packet SRAM</b><span></span></button>
+    <button data-block="sram1" aria-pressed="false" style="--a:#6d9a63"><i></i><b>Capture SRAM</b><span></span></button>
+    <button data-block="dma-a" aria-pressed="false" style="--a:#cf5f8a"><i></i><b>DMA A</b><span></span></button>
+    <button data-block="dma-b" aria-pressed="false" style="--a:#9c3f68"><i></i><b>DMA B</b><span></span></button>
+    <button data-block="crc32" aria-pressed="false" style="--a:#dd93b6"><i></i><b>CRC-32</b><span></span></button>
+    <button data-block="mrx" aria-pressed="false" style="--a:#2fa39c"><i></i><b>10BASE-T receiver</b><span></span></button>
+    <button data-block="la" aria-pressed="false" style="--a:#4a9a56"><i></i><b>Logic analyzer</b><span></span></button>
+    <button data-block="mem" aria-pressed="false" style="--a:#8ba0a4"><i></i><b>Memory control</b><span></span></button>
+    <button data-block="spi" aria-pressed="false" style="--a:#e0d9c4"><i></i><b>Host SPI</b><span></span></button>
+    <button data-block="pins" aria-pressed="false" style="--a:#b3aa94"><i></i><b>Pins and registers</b><span></span></button>
+    <button data-block="clock" aria-pressed="false" style="--a:#ffffff"><i></i><b>Clock tree</b><span></span></button>
+  </div>
 </section>
+<script type="application/json" id="data">@data@</script>
+<script type="module">
+@js@</script>
 </body>
 </html>

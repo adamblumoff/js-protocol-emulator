@@ -2,7 +2,6 @@
   font-family: "Instrument Sans";
   src: url(instrument-sans.woff2) format("woff2");
   font-weight: 400 700;
-  font-stretch: 75% 100%;
   font-display: swap;
 }
 
@@ -37,6 +36,7 @@ body {
   min-height: 100dvh;
   display: grid;
   grid-template-rows: auto minmax(260px, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr);
   background: var(--paper);
   color: var(--ink);
   font: 400 14px/1.35 "Instrument Sans", system-ui, sans-serif;
@@ -65,6 +65,16 @@ canvas {
   height: 100%;
   touch-action: none;
   cursor: grab;
+}
+
+/* the first image sits exactly where viewer.js will draw the whole chip */
+#first {
+  position: absolute;
+  inset: 16px 24px;
+  width: calc(100% - 48px);
+  height: calc(100% - 32px);
+  object-fit: contain;
+  pointer-events: none;
 }
 
 canvas.dragging { cursor: grabbing; }
@@ -115,7 +125,7 @@ canvas:focus-visible { outline-offset: -4px; }
 }
 
 section { padding: 14px 24px 0; }
-section:last-child { padding-bottom: 16px; }
+#blocks { padding-bottom: 16px; }
 .unseen { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
 
@@ -153,6 +163,7 @@ h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
   white-space: nowrap;
 }
 
+#blocks b { font-weight: 500; }
 #blocks i { display: flex; width: 22px; height: 12px; border-radius: 2px; overflow: hidden; box-shadow: 0 0 0 1px #0002; }
 #blocks i::before, #blocks i::after { content: ""; flex: 1; background: var(--a); }
 #blocks i::after { background: var(--b, var(--a)); }
@@ -177,8 +188,14 @@ h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
   #zoom button { min-width: 44px; }
 }
 
+@media (max-width: 699px) {
+  #first { inset: 16px 10px; width: calc(100% - 20px); }
+}
+
 @media (max-width: 560px) {
+  #tools { flex-wrap: wrap; }
   #scale { display: none; }
-  #protocols .row, #blocks .row { grid-template-columns: 1fr 1fr; }
+  #protocols .row, #blocks .row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #blocks span { display: none; }
+  #blocks button { white-space: normal; }
 }

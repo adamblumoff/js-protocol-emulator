@@ -42,7 +42,7 @@ frame = can.poll_rx()              # (ident, data, extended, remote, dlc) or Non
 
 A frame is sent again after every lost arbitration, as CAN requires. `tx_results` counts the outcomes of the last frame. The bit rate must be 1 MHz divided by a whole number up to 25.
 
-Received frames wait in a 512-byte ring in bank 0, which holds about 34 full 11-bit frames. The DMA channel never stops while the host keeps up. If the ring fills, the chip stops acknowledging and the senders repeat their frames. The host checks each record's length and CRC again, because an interrupted frame leaves a partial record behind.
+Received frames wait in a 512-byte ring in bank 0, which holds about 34 full 11-bit frames. The DMA channel never stops while the host keeps up. If the ring fills, the chip stops acknowledging. A sender then repeats its frame, unless another node on the bus acknowledged it. The host checks each record's length and CRC again, because an interrupted frame leaves a partial record behind.
 
 The chip looks for a new frame at least every 26 bit times when the bus is idle.
 
@@ -66,6 +66,8 @@ The Tang Primer 25K ran the frozen RTL at 40 MHz. The Pico 2 was the host, the s
 
 can2040 counted no parse errors and every frame arrived once and in order. The frames mix both identifier lengths, remote frames and 0 to 8 data bytes. This is a functional check. It says nothing about CAN signal levels, long cables, clock error or sustained load.
 
+A [recording of RXD and TXD](captures/can_arbitration_250mhz.vcd) from 27 December shows this at 1 Mb/s. The chip acknowledges two frames, loses arbitration to identifier `0x2A4` at the eighth identifier bit, acknowledges the winner, then sends its own frame 2.9 ms later. The MicroPython host accounts for that delay, because it queues each retry.
+
 The bench found a fault that the simulator had missed. The first driver stopped the receive DMA to rewind its buffer. A MicroPython host needs longer for that than the chip can buffer, so frames went unacknowledged.
 
 To repeat it, build the [can2040 module](../tools/can_bench/Makefile), then mount the files without writing to the Pico.
@@ -84,7 +86,7 @@ The files in `tools/can_bench` are under GPL-3.0, like can2040. Nothing else dep
 An [independent node](../test/can_node.py), written from the protocol definition, shares the bus with the chip and records every error it sees.
 
 - The [bus tests](../tests_py/test_can.py) run the simulator. They cover arbitration between up to four stations at 1 Mb/s with ±0.5 % clock error or 250 ns of transceiver delay, recovery from line noise, a full receive ring, and another node's SOF at every clock around our own.
-- The [pin-level test](../test/test.py) loses arbitration, acknowledges the winner and then sends its own frame. It compares every clock with the simulator. It also passes on the routed netlist from the [official build of 4aad99a](https://github.com/adamblumoff/js-protocol-emulator/actions/runs/49144242950), a zero-delay check of the logic that will be fabricated.
+- The [pin-level test](../test/test.py) loses arbitration, acknowledges the winner and then sends its own frame. It compares every clock with the simulator. It also passes on the routed netlist from the [official build](https://github.com/adamblumoff/js-protocol-emulator/actions/runs/51997985793), a zero-delay check of the logic that will be fabricated.
 
 ```sh
 python -m pytest -q tests_py/test_can.py

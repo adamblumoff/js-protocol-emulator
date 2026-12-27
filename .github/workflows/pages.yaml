@@ -52,12 +52,7 @@ jobs:
           python viewer/build/tiles.py site
 
       - name: Assemble the page
-        run: |
-          mkdir public
-          cp -r site/. viewer/index.html viewer/viewer.css viewer/viewer.js viewer/instrument-sans.woff2 public/
-          mkdir public/data
-          cp viewer/data/blocks.json viewer/data/cells.bin.gz viewer/data/territory.bin.gz public/data/
-          cp viewer/data/protocore.oas public/tinytapeout.oas
+        run: python3 viewer/build/page.py site public
 
       - uses: actions/upload-pages-artifact@v5
         with:

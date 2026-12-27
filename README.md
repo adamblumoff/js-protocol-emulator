@@ -12,7 +12,7 @@ UART RX (uio0) ──► SM0 RX FIFO ──► SM1 ──► MOSI (uio1) and SCK
 
 After the transfer, the bench checks the eight output bytes, the target’s eight replies and the spacing of MOSI edges within each byte. Changing SM1’s program and pin configuration changes the output protocol. The [RTL and gate test](test/test.py) uses the same linked FIFO and edge sniffer to forward UART to UART.
 
-ProtoCore targets 40 MHz in 8 × 4 Tiny Tapeout tiles on IHP 130 nm CMOS5L for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). The frozen design passed local timing, precheck and directed gate simulation. The [verification record](docs/tapeout.md) details the remaining electrical warnings and release checks.
+ProtoCore targets 40 MHz in 8 × 4 Tiny Tapeout tiles on IHP 130 nm CMOS5L for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). The frozen design passed timing, precheck and gate simulation in the official Tiny Tapeout build. The [verification record](docs/tapeout.md) details the remaining electrical warnings and release checks.
 
 [Explore the die](https://adamblumoff.github.io/js-protocol-emulator/) · [Add a protocol](#new-protocols-on-a-frozen-chip) · [Try the simulator](#write-a-pulse-protocol-in-five-minutes) · [Read the datasheet](docs/info.md) · [Look up an instruction](docs/ISA.md) · [Inspect board captures](docs/captures/README.md) · [Wire the FPGA bench](fpga/tang25k/README.md)
 
@@ -73,6 +73,7 @@ UART framing, SPI clock phase and I²C bus sequencing live in [firmware](firmwar
 |---|---|
 | Four pin engines | Each has 32 × 16-bit instruction memory, eight-entry TX and RX FIFOs, side-set, delays and hardware loops. Pair SM0+1 or SM2+3 for 64 instructions. |
 | Timing and bit processing | Fractional dividers, edge resynchronization, clock recovery, NRZI and Manchester coding, stuffing, sync matching and per-engine CRCs up to 16 bits. |
+| 10BASE-T receiver | Fixed logic that recovers Manchester data on `uio1`, checks each frame and queues it in SRAM. Every other protocol here is received by a program. |
 | Packet memory | Two DMA channels move bytes between engine FIFOs and a 512-byte SRAM bank. A shared CRC-32 unit checks or appends a frame checksum. |
 | Logic analyzer | A second 512-byte SRAM bank stores run-length encoded pin observations. A pattern or flag can trigger capture. |
 | Host and pins | Mode 0 SPI, burst transfers, interrupts, synchronized inputs, registered outputs and per-pin open drain. `VERSION` reads `0x5044` and `CAPABILITY` reads `0x24FF`. |

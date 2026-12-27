@@ -1,49 +1,37 @@
 // Draws the die on one canvas, and only when something changes. Pixels come from tiles made
-// by build/tiles.py, block membership from the files made by build/cells.py.
+// by build/tiles.py, block membership from the files made by build/cells.py. build/page.py puts
+// this script and what the first frame needs inside index.html.
 
 const PROTOCOLS = {
-  uart: { name: "UART", rate: "1 Mb/s", uses: ["sm0", "sm0-program", "sm1", "sm1-program"],
+  uart: { uses: ["sm0", "sm0-program", "sm1", "sm1-program"],
     roles: { sm0: "receives", "sm0-program": "8 of 32 words", sm1: "transmits", "sm1-program": "6 of 32 words" } },
-  spi: { name: "SPI", rate: "5 MHz", uses: ["sm0", "sm0-program"],
+  spi: { uses: ["sm0", "sm0-program"],
     roles: { sm0: "controller", "sm0-program": "14 of 32 words" } },
-  i2c: { name: "I²C", rate: "400 kHz", uses: ["sm0", "sm0-program"],
+  i2c: { uses: ["sm0", "sm0-program"],
     roles: { sm0: "controller", "sm0-program": "29 of 32 words" } },
-  ps2: { name: "PS/2", rate: "Keyboard input", uses: ["sm0", "sm0-program"],
+  ps2: { uses: ["sm0", "sm0-program"],
     roles: { sm0: "receives", "sm0-program": "21 of 32 words" } },
-  bridge: { name: "UART to SPI", rate: "1 Mb/s to 2.5 MHz",
-    uses: ["sm0", "sm0-program", "sm1", "sm1-program", "sm2", "sm2-program", "dma-b", "sram0", "mem"],
+  bridge: { uses: ["sm0", "sm0-program", "sm1", "sm1-program", "sm2", "sm2-program", "dma-b", "sram0", "mem"],
     roles: { sm0: "UART in", "sm0-program": "8 of 32 words", sm1: "SPI out", "sm1-program": "14 of 32 words",
       sm2: "times SPI edges", "sm2-program": "18 of 32 words", sram0: "timestamps" } },
-  usb: { name: "USB device", rate: "1.5 Mb/s",
-    uses: ["sm0", "sm0-program", "sm1-program", "sm2", "sm2-program", "sm3-program", "dma-a", "dma-b", "sram0", "mem"],
+  usb: { uses: ["sm0", "sm0-program", "sm1-program", "sm2", "sm2-program", "sm3-program", "dma-a", "dma-b", "sram0", "mem"],
     roles: { sm0: "packets", "sm0-program": "words 0–31", "sm1-program": "SM0 words 32–63",
       sm2: "bus timing", "sm2-program": "words 0–31", "sm3-program": "SM2 words 32–63", sram0: "requests and replies" } },
-  ethernet: { name: "10BASE-T", rate: "10 Mb/s",
-    uses: ["sm0", "sm0-program", "mrx", "crc32", "dma-a", "sram0", "mem"],
+  ethernet: { uses: ["sm0", "sm0-program", "mrx", "crc32", "dma-a", "sram0", "mem"],
     roles: { sm0: "transmits", "sm0-program": "32 of 32 words", crc32: "frame check", sram0: "frames" } },
-  can: { name: "CAN 2.0", rate: "1 Mb/s",
-    uses: ["sm0", "sm0-program", "sm1-program", "sm2", "sm2-program", "sm3", "sm3-program", "dma-a", "dma-b", "sram0", "mem"],
+  can: { uses: ["sm0", "sm0-program", "sm1-program", "sm2", "sm2-program", "sm3", "sm3-program", "dma-a", "dma-b", "sram0", "mem"],
     roles: { sm0: "transmits", "sm0-program": "words 0–31", "sm1-program": "SM0 words 32–63", sm2: "bus timing",
       "sm2-program": "7 of 32 words", sm3: "checks frames", "sm3-program": "32 of 32 words", sram0: "frames" } },
 };
 const ALWAYS = ["spi", "pins"];         // the host port and pads serve every protocol
 
-const BLOCKS = {
-  sm0: ["SM0 engine", "#dc5f3c"], "sm0-program": ["SM0 program", "#f0a184"],
-  sm1: ["SM1 engine", "#dba02c"], "sm1-program": ["SM1 program", "#efcf82"],
-  sm2: ["SM2 engine", "#3b7dc0"], "sm2-program": ["SM2 program", "#8fbbe4"],
-  sm3: ["SM3 engine", "#7d59b0"], "sm3-program": ["SM3 program", "#b7a0da"],
-  sram0: ["Packet SRAM", "#4f7f8c"], sram1: ["Capture SRAM", "#6d9a63"],
-  "dma-a": ["DMA A", "#cf5f8a"], "dma-b": ["DMA B", "#9c3f68"], crc32: ["CRC-32", "#dd93b6"],
-  mrx: ["10BASE-T receiver", "#2fa39c"], la: ["Logic analyzer", "#4a9a56"],
-  mem: ["Memory control", "#8ba0a4"], spi: ["Host SPI", "#e0d9c4"], pins: ["Pins and registers", "#b3aa94"],
-  clock: ["Clock tree", "#ffffff"],
-};
-const LEGEND = ["sm0", "sm1", "sm2", "sm3", "sram0", "sram1", "dma-a", "dma-b", "crc32", "mrx", "la", "mem", "spi", "pins", "clock"];
+// name and color of every block, from the buttons in index.html
+const BLOCKS = {};
 const VIEWS = ["wiring", "cells", "transistors"];
 
 const MAX_TILES = 72;                   // about 1 MB each once decoded
-const MAX_LOADS = 6;
+const MAX_LOADS = 8;
+const MAX_AHEAD = 16;                   // tiles fetched before anyone asks for them
 const MAX_ZOOM = 24;                    // CSS pixels per micron
 const CELL_ZOOM = 1.6;                  // from here on, blocks are drawn cell by cell
 const INK = "15,23,28";
@@ -54,13 +42,22 @@ const readout = $("#readout");
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-let info, tileInfo, DW, DH, names;      // die size in microns, block names by index
+const DATA = JSON.parse($("#data").textContent);    // put there by build/page.py
+const { info, tiles: tileInfo } = DATA;
+const [DW, DH] = info.die, names = info.blocks;     // die size in microns, block names by index
 let area, cells;                        // block per square micron, and every placed cell
 let width = 0, height = 0, dpr = 1;
 let cam = { x: 0, y: 0, k: 1 };         // center in microns, CSS pixels per micron
 let view = "wiring", protocol = null, block = null, hover = null;
-let tint, frame = 0, flight = null, fade = null;
-const base = {}, tiles = new Map(), loading = new Map();
+let frame = 0, flight = null;
+const base = {}, tiles = new Map(), loading = new Map(), ahead = new Set();
+let queue = [], idle = 0, aheadControl = null;
+
+for (const b of document.querySelectorAll("[data-block]")) {
+  const id = b.dataset.block, name = b.querySelector("b").textContent, color = c => b.style.getPropertyValue(c);
+  BLOCKS[id] = [name, color("--a")];
+  if (color("--b")) BLOCKS[`${id}-program`] = [name.replace("engine", "program"), color("--b")];
+}
 
 // ---------------------------------------------------------------- drawing
 
@@ -68,7 +65,7 @@ function redraw() { frame ||= requestAnimationFrame(draw); }
 
 function draw(now) {
   frame = 0;
-  if (!info || !width) return;
+  if (!area || !width) return;
   if (flight) stepFlight(now);
   const s = cam.k * dpr;
   const ox = canvas.width / 2 - cam.x * s, oy = canvas.height / 2 - cam.y * s;
@@ -83,11 +80,6 @@ function draw(now) {
   drawTiles(s, ox, oy);
   drawBlocks(s, ox, oy);
   drawLabels(s, ox, oy);
-  if (fade) {
-    const left = 1 - (now - fade.start) / 260;
-    if (left > 0) { ctx.globalAlpha = left; ctx.drawImage(fade.image, 0, 0); ctx.globalAlpha = 1; redraw(); }
-    else { fade.image.width = 0; fade = null; }
-  }
   drawScale();
   if (flight) redraw();
 }
@@ -97,48 +89,54 @@ function visible() {
   return [clamp(cam.x - hw, 0, DW), clamp(cam.y - hh, 0, DH), clamp(cam.x + hw, 0, DW), clamp(cam.y + hh, 0, DH)];
 }
 
-// Each square of the grid is painted once: with its own tile, or with the sharpest coarser
-// image on hand until that tile arrives.
-function drawTiles(s, ox, oy) {
-  const { tile, levels, scale } = tileInfo;
+// The tiles that show camera c sharply, nearest the center first. The overview covers level 0.
+function squares(c, name = view) {
+  const { tile, levels, scale } = tileInfo, s = c.k * dpr;
   const level = clamp(Math.round(Math.log2(s / scale) + levels - 1), 0, levels - 1);
-  const span = tile * 2 ** (levels - 1 - level) / scale;
-  const [x0, y0, x1, y1] = visible();
-  const wanted = [];
-  for (let row = Math.floor(y0 / span); row * span < y1; row++)
-    for (let col = Math.floor(x0 / span); col * span < x1; col++) {
-      const key = `${view}/${level}/${col}_${row}`;
-      let image = tiles.get(key), left = col * span, top = row * span, density = tile / span;
-      if (image) {
-        tiles.delete(key);              // keep the most recently used at the end
-        tiles.set(key, image);
-      } else {
-        wanted.push([Math.hypot(left + span / 2 - cam.x, top + span / 2 - cam.y), key]);
-        for (let up = 1; !image && up <= level; up++) {
-          image = tiles.get(`${view}/${level - up}/${col >> up}_${row >> up}`);
-          if (image) { density /= 2 ** up; left = (col >> up) * span * 2 ** up; top = (row >> up) * span * 2 ** up; }
-        }
-        if (!image) { image = base[view]; left = top = 0; density = image?.width / DW; }
-        if (!image) continue;
-      }
-      const wx = col * span, wy = row * span, ex = Math.min(wx + span, DW), ey = Math.min(wy + span, DH);
-      const x = Math.round(ox + wx * s), y = Math.round(oy + wy * s);
-      ctx.drawImage(image, (wx - left) * density, (wy - top) * density, (ex - wx) * density, (ey - wy) * density,
-        x, y, Math.round(ox + ex * s) - x, Math.round(oy + ey * s) - y);
-    }
-  if (!flight) load(wanted.sort((a, b) => a[0] - b[0]).map(w => w[1]));
+  const span = tile * 2 ** (levels - 1 - level) / scale, list = [];
+  if (!level) return { level, span, list };
+  const hw = width / 2 / c.k, hh = height / 2 / c.k;
+  for (let row = Math.max(0, Math.floor((c.y - hh) / span)); row * span < Math.min(DH, c.y + hh); row++)
+    for (let col = Math.max(0, Math.floor((c.x - hw) / span)); col * span < Math.min(DW, c.x + hw); col++)
+      list.push({ col, row, key: `${name}/${level}/${col}_${row}`, far: Math.hypot((col + .5) * span - c.x, (row + .5) * span - c.y) });
+  list.sort((a, b) => a.far - b.far);
+  return { level, span, list };
 }
 
-function load(wanted) {
-  const keep = new Set(wanted);
+function drawTiles(s, ox, oy) {
+  const { level, span, list } = squares(cam), whole = base[view];
+  if (whole && !(level && list.every(q => tiles.has(q.key)))) ctx.drawImage(whole, ox, oy, DW * s, DH * s);
+  for (const { col, row, key } of list) {
+    let image = tiles.get(key), up = 0;
+    if (image) {
+      tiles.delete(key);                // keep the most recently used at the end
+      tiles.set(key, image);
+    }
+    while (!image && ++up < level) image = tiles.get(`${view}/${level - up}/${col >> up}_${row >> up}`);
+    if (!image) continue;
+    const size = span * 2 ** up, left = (col >> up) * size, top = (row >> up) * size, density = tileInfo.tile / size;
+    const wx = col * span, wy = row * span, ex = Math.min(wx + span, DW), ey = Math.min(wy + span, DH);
+    const x = Math.round(ox + wx * s), y = Math.round(oy + wy * s);
+    ctx.drawImage(image, (wx - left) * density, (wy - top) * density, (ex - wx) * density, (ey - wy) * density,
+      x, y, Math.round(ox + ex * s) - x, Math.round(oy + ey * s) - y);
+  }
+  if (!flight) request(list);
+}
+
+function request(list) {
+  const keep = new Set(list.map(q => q.key));
   for (const [key, control] of loading) if (!keep.has(key)) { control.abort(); loading.delete(key); }
-  for (const key of wanted) {
-    if (loading.size >= MAX_LOADS) return;
-    if (loading.has(key)) continue;
-    const control = new AbortController();
+  queue = [...keep].filter(key => !tiles.has(key) && !loading.has(key));
+  pump();
+}
+
+function pump() {
+  clearTimeout(idle);
+  if (queue.length) aheadControl?.abort();
+  while (queue.length && loading.size < MAX_LOADS) {
+    const key = queue.shift(), control = new AbortController();
     loading.set(key, control);
-    fetch(`tiles/${key}.webp`, { signal: control.signal })
-      .then(r => r.ok ? r.blob() : Promise.reject(r.status)).then(createImageBitmap)
+    asset(`${DATA.tilePath}/${key}.webp`, { signal: control.signal }).then(r => r.blob()).then(createImageBitmap)
       .then(image => {
         if (control.signal.aborted) return image.close();
         tiles.set(key, image);
@@ -149,10 +147,26 @@ function load(wanted) {
         }
         loading.delete(key);
         redraw();
+        pump();
       }).catch(() => {                  // aborted, or the network failed: retry on the next draw
         if (loading.get(key) === control) loading.delete(key);
       });
   }
+  if (!loading.size) idle = setTimeout(lookAhead, 200);
+}
+
+// Once the view is sharp, put the tiles a small move or a zoom would need in the browser's cache.
+function lookAhead(targets) {
+  const link = navigator.connection;
+  if (link?.saveData || (link && link.effectiveType !== "4g") || flight || loading.size) return;
+  targets ??= [squares({ ...cam, k: cam.k * 2 }).list, squares(settle({ ...cam, x: cam.x + width / 3 / cam.k })).list,
+    squares(settle({ ...cam, x: cam.x - width / 3 / cam.k })).list];
+  const keys = targets.flat().map(q => q.key).filter(key => !tiles.has(key) && !ahead.has(key)).slice(0, MAX_AHEAD);
+  aheadControl?.abort();
+  aheadControl = new AbortController();
+  for (const key of new Set(keys))
+    asset(`${DATA.tilePath}/${key}.webp`, { signal: aheadControl.signal, priority: "low" })
+      .then(r => r.arrayBuffer()).then(() => ahead.add(key)).catch(() => {});
 }
 
 function chosen() {
@@ -161,20 +175,19 @@ function chosen() {
   return null;
 }
 
+const tint = document.createElement("canvas");
+let tintImage, tintPixels;
+
 function buildTint() {
-  const on = chosen(), n = names.length;
-  const table = names.map((name, i) => {
-    const c = BLOCKS[name][1], rgb = [1, 3, 5].map(j => parseInt(c.slice(j, j + 2), 16));
-    return !on ? [...rgb, 168] : on.has(name) ? [...rgb, 205] : [15, 23, 28, 190];
+  const on = chosen(), table = new Uint32Array(64), pack = (r, g, b, a) => (a << 24 | b << 16 | g << 8 | r) >>> 0;
+  names.forEach((name, i) => {
+    const rgb = [1, 3, 5].map(j => parseInt(BLOCKS[name][1].slice(j, j + 2), 16));
+    table[i] = !on ? pack(...rgb, 168) : on.has(name) ? pack(...rgb, 205) : pack(15, 23, 28, 190);
   });
-  const image = new ImageData(area.width, area.height), out = image.data, map = area.data, w = area.width;
-  for (let i = 0, p = 0; i < map.length; i++, p += 4) {
-    const b = map[i], c = table[b];
-    const edge = b !== map[i + 1] || b !== map[i + w];
-    out[p] = edge ? 15 : c[0]; out[p + 1] = edge ? 23 : c[1]; out[p + 2] = edge ? 28 : c[2];
-    out[p + 3] = edge ? 200 : c[3];
-  }
-  tint.getContext("2d").putImageData(image, 0, 0);
+  table.fill(pack(15, 23, 28, 200), 32);
+  const { shade } = area;
+  for (let i = 0; i < shade.length; i++) tintPixels[i] = table[shade[i]];
+  tint.getContext("2d").putImageData(tintImage, 0, 0);
 }
 
 function drawBlocks(s, ox, oy) {
@@ -289,7 +302,6 @@ function settle(c) {
 
 function moveTo(c) {
   flight = null;
-  if (fade) { fade.image.width = 0; fade = null; }
   cam = settle(c);
   redraw();
 }
@@ -303,8 +315,8 @@ function flyTo(target) {
   target = settle({ ...target });
   point(null);
   if (still.matches) return moveTo(target);
-  if (fade) { fade.image.width = 0; fade = null; }
-  flight = { from: { ...cam }, to: target, start: performance.now(), ms: 420 };
+  flight = { from: { ...cam }, to: target, start: performance.now(), ms: 180 };
+  request(squares(target).list);
   redraw();
 }
 
@@ -319,13 +331,6 @@ function stepFlight(now) {
 // ---------------------------------------------------------------- choices
 
 function change(apply) {
-  if (!still.matches && !flight && width && info) {
-    const image = fade?.image ?? document.createElement("canvas");
-    image.width = canvas.width;
-    image.height = canvas.height;
-    image.getContext("2d").drawImage(canvas, 0, 0);
-    fade = { image, start: performance.now() };
-  }
   apply();
   buildTint();
   sync();
@@ -333,9 +338,10 @@ function change(apply) {
 }
 
 function setView(next) {
-  if (next === view) return;
-  change(() => { view = next; });
+  view = next;
   loadBase(next);
+  sync();
+  redraw();
 }
 
 function setProtocol(next) { change(() => { protocol = protocol === next ? null : next; block = null; }); }
@@ -359,7 +365,7 @@ function readHash() {
   const parts = location.hash.slice(1).split("/");
   view = parts.find(p => VIEWS.includes(p)) ?? "wiring";
   protocol = parts.find(p => Object.hasOwn(PROTOCOLS, p)) ?? null;
-  block = protocol ? null : parts.find(p => LEGEND.includes(p)) ?? null;
+  block = protocol ? null : parts.find(p => $(`[data-block="${CSS.escape(p)}"]`)) ?? null;
 }
 
 // ---------------------------------------------------------------- pointing at things
@@ -448,6 +454,8 @@ canvas.addEventListener("keydown", e => {
   e.preventDefault();
 });
 
+for (const b of document.querySelectorAll("[data-view]"))
+  b.addEventListener("pointerenter", () => lookAhead([squares(cam, b.dataset.view).list]));
 $("#views").addEventListener("click", e => { if (e.target.dataset.view) setView(e.target.dataset.view); });
 $("#zoom").addEventListener("click", e => {
   const kind = e.target.dataset.zoom;
@@ -456,20 +464,34 @@ $("#zoom").addEventListener("click", e => {
 
 // ---------------------------------------------------------------- start
 
-const need = (url, how) => fetch(url).then(r => r.ok ? r[how]() : Promise.reject(new Error(`${url}: ${r.status}`)));
+const unzipped = async response =>
+  new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 
-// Data stays out of images: browsers that resist fingerprinting alter pixels read from a canvas.
-const unzipped = async url =>
-  new Response((await need(url, "blob")).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+// File names change with their contents. A missing one means that this page is an old copy.
+async function asset(url, options) {
+  const response = await fetch(url, options);
+  if (response.status === 404) renew();
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
+  return response;
+}
 
-async function loadBase(name) {
-  if (base[name]) return;
-  base[name] = await createImageBitmap(await need(`tiles/${name}.webp`, "blob"));
-  redraw();
+let renewed = performance.getEntriesByType("navigation")[0]?.type === "reload";
+async function renew() {
+  if (renewed) return;
+  renewed = true;
+  const page = await (await fetch(location.pathname, { cache: "reload" })).text();
+  if (page.includes('id="data"')) location.reload();    // not while another page is published here
+}
+
+// The small image inside the page serves until the sharp one is here.
+const sharp = {};
+function loadBase(name) {
+  return sharp[name] ??= asset(`${DATA.tilePath}/${name}.webp`).then(r => r.blob()).then(createImageBitmap)
+    .then(image => { base[name] = image; redraw(); }, () => { delete sharp[name]; });
 }
 
 async function loadCells() {
-  const raw = await unzipped("data/cells.bin.gz"), n = info.count;
+  const raw = await unzipped(await asset(DATA.cells)), n = info.count;
   const part = i => new Uint8Array(raw, n * (2 + i), n);
   const loaded = { x: new Uint16Array(raw, 0, n), y: part(0), w: part(1), block: part(2), kind: part(3) };
   const rows = new Uint32Array(Math.ceil(DH / info.row) + 2);
@@ -479,27 +501,11 @@ async function loadCells() {
   redraw();
 }
 
-function buildButtons() {
-  $("#protocols .row").append(...Object.entries(PROTOCOLS).map(([id, p]) => {
-    const b = document.createElement("button");
-    b.dataset.protocol = id;
-    b.innerHTML = "<b></b><span></span>";
-    b.children[0].textContent = p.name;
-    b.children[1].textContent = p.rate;
-    b.addEventListener("click", () => setProtocol(id));
-    return b;
-  }));
-  const count = name => info.cells[names.indexOf(name)] || 0;
-  $("#blocks .row").append(...LEGEND.map(id => {
-    const b = document.createElement("button"), total = count(id) + count(`${id}-program`);
-    b.dataset.block = id;
-    b.innerHTML = "<i></i><b style='font-weight:500'></b><span></span>";
-    b.children[0].style.cssText = `--a:${BLOCKS[id][1]};--b:${(BLOCKS[`${id}-program`] ?? BLOCKS[id])[1]}`;
-    b.children[1].textContent = BLOCKS[id][0];
-    b.children[2].textContent = total ? `${total.toLocaleString("en-US")} cells` : "512 bytes";
-    b.addEventListener("click", () => setBlock(id));
-    return b;
-  }));
+for (const b of document.querySelectorAll("[data-protocol]")) b.addEventListener("click", () => setProtocol(b.dataset.protocol));
+for (const b of document.querySelectorAll("[data-block]")) {
+  const id = b.dataset.block, count = name => info.cells[names.indexOf(name)] || 0, total = count(id) + count(`${id}-program`);
+  b.querySelector("span").textContent = total ? `${total.toLocaleString("en-US")} cells` : "512 bytes";
+  b.addEventListener("click", () => setBlock(id));
 }
 
 let paper;
@@ -507,20 +513,27 @@ const readPaper = () => { paper = getComputedStyle(document.documentElement).get
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", readPaper);
 readPaper();
 
-readHash();
-let map;
-[info, tileInfo, map] = await Promise.all([need("data/blocks.json", "json"), need("tiles.json", "json"), unzipped("data/territory.bin.gz")]);
-area = { data: new Uint8Array(map), width: info.area[0], height: info.area[1] };
-[DW, DH] = info.die;
-names = info.blocks;
 for (const s of ["sram0", "sram1"]) { const [a, b, c, d] = info.srams[s]; info.labels[s] = [(a + c) / 2, DH - (b + d) / 2, (d - b) / 2]; }
-tint = document.createElement("canvas");
-tint.width = area.width;
-tint.height = area.height;
-buildButtons();
-buildTint();
-sync();
 $("#model").href += `&model=${encodeURIComponent(new URL("tinytapeout.oas", location.href.split("#")[0]).href)}`;
+readHash();
+sync();
+loadBase(view);
+
+// Data stays out of images: browsers that resist fingerprinting alter pixels read from a canvas.
+const [w, h] = info.area, data = new Uint8Array(await unzipped(await fetch(DATA.territory)));
+const shade = data.map((b, i) => b !== data[i + 1] || b !== data[i + w] ? 32 : b);     // 32: a border
+area = { data, shade, width: w, height: h };
+tint.width = w;
+tint.height = h;
+tintImage = new ImageData(w, h);
+tintPixels = new Uint32Array(tintImage.data.buffer);
+buildTint();
+const first = $("#first");
+await Promise.all(VIEWS.map(async name => {
+  const image = name === "wiring" ? first : Object.assign(new Image(), { src: DATA.previews[name] });
+  await image.decode();
+  base[name] ??= image;
+}));
 
 let started = false;
 new ResizeObserver(() => {
@@ -532,9 +545,11 @@ new ResizeObserver(() => {
   canvas.height = Math.round(height * dpr);
   started = true;
   moveTo(whole ? fitted() : cam);
+  draw(performance.now());
+  first.remove();
 }).observe(canvas);
 
 addEventListener("hashchange", () => { change(readHash); loadBase(view); });
-document.fonts.load('600 15px "Instrument Sans"').then(redraw);
-await loadBase(view);
-(window.requestIdleCallback ?? setTimeout)(loadCells);
+document.fonts.load('600 15px "Instrument Sans"').then(redraw, () => {});
+await sharp[view];
+(window.requestIdleCallback ?? setTimeout)(() => { loadCells().catch(() => {}); VIEWS.forEach(loadBase); });
