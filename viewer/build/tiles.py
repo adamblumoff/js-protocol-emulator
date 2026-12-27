@@ -2,7 +2,7 @@
 
     python viewer/build/tiles.py OUT_DIR [--jobs N]
 
-Writes OUT_DIR/tiles/<view>/<level>/<column>_<row>.webp, an overview and a small preview per
+Writes OUT_DIR/tiles/<view>/<level>/<column>_<row>.avif, an overview and a small preview per
 view, and tiles.json. Each level doubles the resolution of the one before. The overview is
 level 0.
 """
@@ -25,7 +25,7 @@ TILE = 512
 LEVELS = 5          # 0.75 to 12 pixels per micron
 BLOCK = TILE * 4    # rendered at once, plus a margin so shadows cross block edges
 MARGIN = 16
-QUALITY = 62
+QUALITY = 55
 PREVIEW = 512       # width of the image that goes inside the page
 
 # name: GDS layer, color, opacity, shadow cast on what lies below, edge highlight
@@ -104,7 +104,7 @@ def save_tiles(pixels, name, level, x0, y0, edge=None):
     for y in range(0, pixels.shape[0], TILE):
         for x in range(0, pixels.shape[1], TILE):
             Image.fromarray(pixels[y:y + TILE, x:x + TILE]).save(
-                folder / f"{(x0 + x) // TILE}_{(y0 + y) // TILE}.webp", quality=QUALITY, method=4)
+                folder / f"{(x0 + x) // TILE}_{(y0 + y) // TILE}.avif", quality=QUALITY, speed=8, max_threads=1)
 
 
 def halve(p):
@@ -139,7 +139,7 @@ def pyramid(job):
         save_tiles(pixels, name, level, 0, 0)
         pixels = halve(pixels)
     whole = Image.fromarray(pixels)
-    whole.save(out / "tiles" / f"{name}.webp", quality=70, method=6)
+    whole.save(out / "tiles" / f"{name}.avif", quality=QUALITY, speed=6)
     whole.resize((PREVIEW, round(PREVIEW * whole.height / whole.width)), Image.LANCZOS).save(
         out / "tiles" / f"{name}-small.webp", quality=50, method=6)
 

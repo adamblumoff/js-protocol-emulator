@@ -58,6 +58,12 @@ A follow-up at 140.4 MHz delivered 4,059 of 4,096 frames. The host saw 36 altere
 
 At nominal frequency, each continuous test replayed a 32 KiB Pico DMA ring for 2.097 seconds. Most gaps were 9.6 µs. The ring added 3.2 µs every 195 short frames or 80 µs every 59 long frames. With two runs per size the hardware counted 62,400 short and 18,880 long frames as valid. The MicroPython driver retrieved 1,472 and 821 respectively including the final drain. An experimental preallocated SPI loop compared raw word order and retrieved 5,627 and 2,972 in separate runs of the same size. Every remaining frame was accounted for by the drop counter. Use this interface for bounded bursts or selective capture. Even ideal 4 MHz SPI falls short of the offered 7.62 and 9.28 Mb/s of frame data.
 
+## Frozen design, 27 December
+
+The image was rebuilt from the frozen RTL and routed at 41.05 MHz. Every check passed on it: UART 2 of 2, SPI 4 of 4, I²C 3 of 3, PS/2 1 of 1, USB 11 of 11 and Ethernet ARP 5 of 5. The [CAN recording](can_arbitration_250mhz.vcd) is from the same session. The eight traces above were not replaced.
+
+USB first failed 2 checks. The DL16 showed complete replies with valid CRCs. The Pico needs about 0.4 ms to inspect each word it receives, and its 3 ms limit ended before the last one. The limit is now 10 ms.
+
 ## Take another capture
 
 Use the [board wiring guide](../../fpga/tang25k/README.md) and a common ground. The historical setup used `--alt-pins`. Connect DL16 CH0 to GP17 (`uio1`) and CH1 to GP16 (`uio0`). For the bridge alone, move CH0 to GP19 (`uio3`) and CH1 to GP18 (`uio2`). These probe assignments differ from the general-purpose channel numbering in the board guide.

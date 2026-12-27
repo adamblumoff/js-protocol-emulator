@@ -30,7 +30,7 @@ const BLOCKS = {};
 const VIEWS = ["wiring", "cells", "transistors"];
 
 const MAX_TILES = 72;                   // about 1 MB each once decoded
-const MAX_LOADS = 8;
+const MAX_LOADS = 16;
 const MAX_AHEAD = 16;                   // tiles fetched before anyone asks for them
 const MAX_ZOOM = 24;                    // CSS pixels per micron
 const CELL_ZOOM = 1.6;                  // from here on, blocks are drawn cell by cell
@@ -136,7 +136,7 @@ function pump() {
   while (queue.length && loading.size < MAX_LOADS) {
     const key = queue.shift(), control = new AbortController();
     loading.set(key, control);
-    asset(`${DATA.tilePath}/${key}.webp`, { signal: control.signal }).then(r => r.blob()).then(createImageBitmap)
+    asset(`${DATA.tilePath}/${key}.avif`, { signal: control.signal }).then(r => r.blob()).then(createImageBitmap)
       .then(image => {
         if (control.signal.aborted) return image.close();
         tiles.set(key, image);
@@ -165,7 +165,7 @@ function lookAhead(targets) {
   aheadControl?.abort();
   aheadControl = new AbortController();
   for (const key of new Set(keys))
-    asset(`${DATA.tilePath}/${key}.webp`, { signal: aheadControl.signal, priority: "low" })
+    asset(`${DATA.tilePath}/${key}.avif`, { signal: aheadControl.signal, priority: "low" })
       .then(r => r.arrayBuffer()).then(() => ahead.add(key)).catch(() => {});
 }
 
@@ -486,7 +486,7 @@ async function renew() {
 // The small image inside the page serves until the sharp one is here.
 const sharp = {};
 function loadBase(name) {
-  return sharp[name] ??= asset(`${DATA.tilePath}/${name}.webp`).then(r => r.blob()).then(createImageBitmap)
+  return sharp[name] ??= asset(`${DATA.tilePath}/${name}.avif`).then(r => r.blob()).then(createImageBitmap)
     .then(image => { base[name] = image; redraw(); }, () => { delete sharp[name]; });
 }
 

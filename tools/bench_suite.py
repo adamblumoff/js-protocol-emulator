@@ -1200,7 +1200,7 @@ class UsbHost:
     def close(self):
         _pio_close(self.tx, self.rx)
 
-    def send(self, packets, reply=True, timeout_us=3000):
+    def send(self, packets, reply=True, timeout_us=10000):
         rx = self.rx
         rx.active(0)
         rx.restart()
